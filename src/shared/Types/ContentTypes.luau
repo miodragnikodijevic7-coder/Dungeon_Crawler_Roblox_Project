@@ -1,0 +1,261 @@
+--!strict
+
+-- Frozen DLC-first content schema types.
+-- Layer 2: depends only on CombatTypes.
+-- All content definitions carry Id, PackId (default "Base"), and Unlock metadata.
+
+local CombatTypes = require(script.Parent.CombatTypes)
+
+export type ContentCategory =
+	"Weapons"
+	| "Runes"
+	| "Scrolls"
+	| "Classes"
+	| "Races"
+	| "Monsters"
+	| "Events"
+	| "Puzzles"
+	| "Acts"
+
+export type ElementType = "Earth" | "Water" | "Fire" | "Air" | "Spirit" | "Neutral"
+
+export type RarityType = "Common" | "Uncommon" | "Rare" | "Epic" | "Legendary" | "Mythic"
+
+export type UnlockMethod = "Default" | "Shards" | "Achievement" | "PackOwned"
+
+export type UnlockMetadata = {
+	Method: UnlockMethod,
+	ShardCost: number?,
+	RequiredPackId: string?,
+	RequirementKey: string?,
+}
+
+export type HookBinder = (entity: CombatTypes.Entity, api: CombatTypes.CombatAPI) -> { CombatTypes.DisconnectHandle }
+
+export type RuneHookBinder = (
+	entity: CombatTypes.Entity,
+	api: CombatTypes.CombatAPI,
+	tier: number
+) -> { CombatTypes.DisconnectHandle }
+
+export type WeaponDef = {
+	Id: string,
+	PackId: string,
+	Name: string,
+	Description: string,
+	Unlock: UnlockMetadata,
+	Tags: { string }?,
+	Element: ElementType?,
+	Rarity: RarityType?,
+	ClassPool: { string }?,
+	Presentation: CombatTypes.PresentationKeys?,
+	IsStarter: boolean?,
+	BaseDamage: number,
+	ComboSteps: { CombatTypes.ComboStepDef },
+	M2ManaCost: number,
+	M2Cooldown: number,
+	M2DamageMult: number?,
+	M2PoiseDamage: number?,
+	M2Hitbox: CombatTypes.HitboxSpec,
+	M2Presentation: CombatTypes.PresentationKeys,
+	OnM2Cast: ((context: CombatTypes.ActionContext, api: CombatTypes.CombatAPI) -> ())?,
+	CriticalDamageMult: number,
+	CriticalCooldown: number?,
+	CriticalHitbox: CombatTypes.HitboxSpec,
+	CriticalPresentation: CombatTypes.PresentationKeys,
+	Bind: HookBinder?,
+}
+
+export type RuneDef = {
+	Id: string,
+	PackId: string,
+	Name: string,
+	Description: string,
+	Unlock: UnlockMetadata,
+	Tags: { string }?,
+	Element: ElementType,
+	Rarity: RarityType,
+	ClassPool: { string }?,
+	Presentation: CombatTypes.PresentationKeys?,
+	MaxTier: number?,
+	Priority: number?,
+	IsSpiritOverride: boolean?,
+	Bind: RuneHookBinder?,
+}
+
+export type ScrollDef = {
+	Id: string,
+	PackId: string,
+	Name: string,
+	Description: string,
+	Unlock: UnlockMetadata,
+	Tags: { string }?,
+	Element: ElementType,
+	Rarity: RarityType,
+	ClassPool: { string },
+	Presentation: CombatTypes.PresentationKeys?,
+	ManaCost: number,
+	Cooldown: number,
+	BasePower: number,
+	Hitbox: CombatTypes.HitboxSpec?,
+	OnCast: ((context: CombatTypes.ScrollCastContext, api: CombatTypes.CombatAPI) -> ())?,
+}
+
+export type ClassDef = {
+	Id: string,
+	PackId: string,
+	Name: string,
+	Description: string,
+	Unlock: UnlockMetadata,
+	Tags: { string }?,
+	Element: ElementType?,
+	Rarity: RarityType?,
+	ClassPool: { string }?,
+	Presentation: CombatTypes.PresentationKeys?,
+	BaseStats: { [string]: number },
+	AllowedStarterWeapons: { string }?,
+	ScrollPoolTags: { string }?,
+	Bind: HookBinder?,
+}
+
+export type RaceDef = {
+	Id: string,
+	PackId: string,
+	Name: string,
+	Description: string,
+	Unlock: UnlockMetadata,
+	Tags: { string }?,
+	Element: ElementType?,
+	Rarity: RarityType?,
+	ClassPool: { string }?,
+	Presentation: CombatTypes.PresentationKeys?,
+	StatBonuses: { [string]: number },
+	Bind: HookBinder?,
+}
+
+export type MonsterAttackDef = {
+	AttackId: string,
+	Damage: number,
+	PoiseDamage: number,
+	WindupSeconds: number,
+	Cooldown: number,
+	CanParry: boolean,
+	Hitbox: CombatTypes.HitboxSpec,
+	Presentation: CombatTypes.PresentationKeys,
+}
+
+export type MonsterDef = {
+	Id: string,
+	PackId: string,
+	Name: string,
+	Description: string,
+	Unlock: UnlockMetadata,
+	Tags: { string }?,
+	Element: ElementType?,
+	Rarity: RarityType?,
+	ClassPool: { string }?,
+	Presentation: CombatTypes.PresentationKeys?,
+	Tier: "Normal" | "Elite" | "Boss",
+	Archetype: ("Rusher" | "Bruiser" | "Zoner" | "Disruptor" | "Boss")?,
+	ThreatCost: number?,
+	MaxHP: number,
+	MaxPoise: number,
+	MoveSpeed: number,
+	ShardReward: number,
+	Attacks: { MonsterAttackDef },
+	Bind: HookBinder?,
+}
+
+export type EventChoiceDef = {
+	ChoiceId: string,
+	Label: string,
+	Description: string,
+	ShardDelta: number?,
+	HealPercent: number?,
+	HpCostPercent: number?,
+	GrantRune: boolean?,
+	GrantRuneElement: ElementType?,
+	GrantScroll: boolean?,
+	TriggerCombatEncounterId: string?,
+	TriggerAmbushThreatBudget: number?,
+}
+
+export type EventDef = {
+	Id: string,
+	PackId: string,
+	Name: string,
+	Description: string,
+	Unlock: UnlockMetadata,
+	Tags: { string }?,
+	Element: ElementType?,
+	Rarity: RarityType,
+	ClassPool: { string }?,
+	Presentation: CombatTypes.PresentationKeys?,
+	Choices: { EventChoiceDef },
+}
+
+export type PuzzleDef = {
+	Id: string,
+	PackId: string,
+	Name: string,
+	Description: string,
+	Unlock: UnlockMetadata,
+	Tags: { string }?,
+	Element: ElementType?,
+	Rarity: RarityType,
+	ClassPool: { string }?,
+	Presentation: CombatTypes.PresentationKeys?,
+	PuzzleKind: string,
+	SolutionSteps: { string }?,
+	MaxAttempts: number?,
+	TimeLimitSeconds: number?,
+	SuccessShardReward: number,
+	SuccessGrantsRune: boolean?,
+	FailureDamagePercent: number?,
+}
+
+export type ActDef = {
+	Id: string,
+	PackId: string,
+	Name: string,
+	Description: string,
+	Unlock: UnlockMetadata,
+	Tags: { string }?,
+	Element: ElementType?,
+	Rarity: RarityType?,
+	ClassPool: { string }?,
+	Presentation: CombatTypes.PresentationKeys?,
+	ActOrder: number,
+	MonsterPoolIds: { string },
+	ElitePoolIds: { string },
+	BossMonsterId: string,
+	EventPoolIds: { string },
+	PuzzlePoolIds: { string },
+	BaseShardReward: number,
+	PlaceWeights: { [string]: number }?,
+	ThreatBudgetBase: number?,
+	ThreatBudgetPerDepth: number?,
+}
+
+export type PackDef = {
+	Id: string,
+	Name: string,
+	Description: string,
+	IsBase: boolean,
+	GamePassId: number?,
+	Unlock: UnlockMetadata,
+	Tags: { string }?,
+}
+
+export type AnyContentDef =
+	WeaponDef
+	| RuneDef
+	| ScrollDef
+	| ClassDef
+	| RaceDef
+	| MonsterDef
+	| EventDef
+	| PuzzleDef
+	| ActDef
+
+return table.freeze({})

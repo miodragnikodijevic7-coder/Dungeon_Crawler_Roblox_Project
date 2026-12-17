@@ -1,0 +1,44 @@
+{
+  "name": "DungeonCrawler_DevTypecheck",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "$className": "ReplicatedStorage",
+      "Shared": {
+        "$path": "src/shared"
+      }
+    },
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "Shared": {
+        "$path": "src/server/shared"
+      },
+      "Lobby": {
+        "$path": {
+          "optional": "src/server/lobby"
+        }
+      },
+      "Game": {
+        "$path": {
+          "optional": "src/server/game"
+        }
+      }
+    },
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "StarterPlayerScripts": {
+        "$className": "StarterPlayerScripts",
+        "ClientLobby": {
+          "$path": {
+            "optional": "src/client/lobby"
+          }
+        },
+        "ClientGame": {
+          "$path": {
+            "optional": "src/client/game"
+          }
+        }
+      }
+    }
+  }
+}

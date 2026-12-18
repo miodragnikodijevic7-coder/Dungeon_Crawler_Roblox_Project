@@ -65,6 +65,10 @@ local HITBOX_RESOLUTION = 240
 local DEFAULT_TARGET_HIT_RADIUS = 1.5
 local MELEE_RANGE_TOLERANCE_STUDS = 5.0
 
+-- Tunable 2.5D character-facing ranged forgiveness constants.
+local MIN_CORRIDOR_HALF_WIDTH = 6.0 -- 2.5D Z-depth / lateral forgiveness (studs)
+local MIN_PROJECTILE_SWEEP_RADIUS = 2.25 -- minimum Spherecast radius for ranged projectiles (studs)
+
 local _entityModelsById: { [string]: Model } = {}
 local _weaponModelsById: { [string]: Model } = {}
 local _cachedHitboxesByEntityId: { [string]: CachedHitboxEntry } = {}
@@ -281,37 +285,34 @@ local function getTargetCenterAndHitRadius(entity: CombatTypes.Entity): (Vector3
 	return entity.CFrame.Position, DEFAULT_TARGET_HIT_RADIUS
 end
 
-local function getProjectileSpawnPosition(source: CombatTypes.Entity, origin: CFrame?): Vector3
-	local weaponModel = _weaponModelsById[source.Id]
-	if weaponModel ~= nil and weaponModel.Parent ~= nil then
-		local vfxTip = AssetRegistry:GetAttachment(weaponModel, "VfxTip")
-		if vfxTip ~= nil then
-			return vfxTip.WorldPosition
-		end
-		if weaponModel.PrimaryPart ~= nil then
-			return weaponModel.PrimaryPart.Position
-		end
+local function flattenXZ(vec: Vector3): Vector3
+	local flat = Vector3.new(vec.X, 0, vec.Z)
+	if flat.Magnitude >= 1e-4 then
+		return flat.Unit
 	end
+	return Vector3.new(0, 0, -1)
+end
 
+-- Originate ranged scans and projectile casts directly from HumanoidRootPart.Position
+-- along the flattened XZ HumanoidRootPart.CFrame.LookVector (falling back to origin / source.CFrame).
+local function getRangedOriginAndFacing(source: CombatTypes.Entity, origin: CFrame?): (Vector3, Vector3)
 	local entityModel = _entityModelsById[source.Id]
 	if entityModel == nil and source.Player ~= nil then
 		entityModel = source.Player.Character
 	end
+
 	if entityModel ~= nil and entityModel.Parent ~= nil then
-		local hitOrigin = AssetRegistry:GetAttachment(entityModel, "HitOrigin")
-		if hitOrigin ~= nil then
-			return hitOrigin.WorldPosition
+		local hrp = entityModel:FindFirstChild("HumanoidRootPart")
+		if hrp ~= nil and hrp:IsA("BasePart") then
+			return hrp.Position, flattenXZ(hrp.CFrame.LookVector)
 		end
-		local primary = entityModel.PrimaryPart or entityModel:FindFirstChild("HumanoidRootPart")
-		if primary ~= nil and primary:IsA("BasePart") then
-			return primary.Position + primary.CFrame.LookVector * 1.5
+		if entityModel.PrimaryPart ~= nil then
+			return entityModel.PrimaryPart.Position, flattenXZ(entityModel.PrimaryPart.CFrame.LookVector)
 		end
 	end
 
-	if origin ~= nil then
-		return origin.Position
-	end
-	return source.CFrame.Position
+	local fallbackCFrame = origin or source.CFrame
+	return fallbackCFrame.Position, flattenXZ(fallbackCFrame.LookVector)
 end
 
 local function registerPendingWindup(entityId: string, onCancel: (() -> ())?): PendingWindup
@@ -370,6 +371,8 @@ local function finishMeleeSwingOnce(swing: ActiveMeleeSwing, cancelled: boolean)
 end
 
 local LiveHitboxAdapter = {}
+LiveHitboxAdapter.MIN_CORRIDOR_HALF_WIDTH = MIN_CORRIDOR_HALF_WIDTH
+LiveHitboxAdapter.MIN_PROJECTILE_SWEEP_RADIUS = MIN_PROJECTILE_SWEEP_RADIUS
 
 function LiveHitboxAdapter:Init(): ()
 	getOrCreateProjectilesFolder()
@@ -450,40 +453,20 @@ function LiveHitboxAdapter.CancelEntityHitboxes(_self: HitboxService.LiveAdapter
 end
 
 -- HITBOX_SPEC.md Section 4.1:
--- 2D XZ horizontal aim corridor (Y-ignored) -> exact 3D elevation-locked launchDir with ZERO velocity prediction.
+-- 2.5D character-facing XZ corridor (originating from HumanoidRootPart, Y-ignored, 6-stud lateral forgiveness)
+-- -> exact 3D elevation-locked launchDir with ZERO velocity prediction (never mouse position).
 function LiveHitboxAdapter:ResolveRangedLaunch(
 	source: CombatTypes.Entity,
 	spec: CombatTypes.HitboxSpec,
 	origin: CFrame?,
-	targetPosition: Vector3?
+	_targetPosition: Vector3?
 ): (Vector3, Vector3, string?)
-	local spawnPos = getProjectileSpawnPosition(source, origin)
+	-- 1. Extract HumanoidRootPart origin & flattened XZ character facing vector (never mouse aim).
+	local spawnPos, aimXZ = getRangedOriginAndFacing(source, origin)
 	local range = math.max(1, spec.Range or 30.0)
-	local baseCFrame = origin or source.CFrame
-
-	local rawAimPos: Vector3
-	if targetPosition ~= nil then
-		rawAimPos = targetPosition
-	else
-		rawAimPos = spawnPos + baseCFrame.LookVector * range
-	end
-
-	-- 1. Extract flattened XZ aim direction.
-	local flatDelta = Vector3.new(rawAimPos.X - spawnPos.X, 0, rawAimPos.Z - spawnPos.Z)
-	local aimXZ: Vector3
-	if flatDelta.Magnitude >= 1e-3 then
-		aimXZ = flatDelta.Unit
-	else
-		local flatLook = Vector3.new(baseCFrame.LookVector.X, 0, baseCFrame.LookVector.Z)
-		if flatLook.Magnitude >= 1e-3 then
-			aimXZ = flatLook.Unit
-		else
-			aimXZ = Vector3.new(0, 0, -1)
-		end
-	end
 
 	-- 2. Vertical-column horizontal corridor scan (ignores Y completely, zero velocity prediction).
-	local baseCorridorHalfWidth = math.max(spec.Radius or 2.5, 2.0)
+	local baseCorridorHalfWidth = math.max(spec.Radius or 2.5, MIN_CORRIDOR_HALF_WIDTH)
 	local hasConeAngle = spec.AngleDegrees ~= nil and spec.AngleDegrees > 0
 	local tanHalfCone = if hasConeAngle
 		then math.tan(math.rad(math.clamp(spec.AngleDegrees :: number, 1, 170) * 0.5))
@@ -812,11 +795,11 @@ function LiveHitboxAdapter.LaunchProjectile(
 		end
 
 		local spawnPos, launchDir, lockedTargetId =
-			LiveHitboxAdapter:ResolveRangedLaunch(source, spec, request.Origin, request.TargetPosition)
+			LiveHitboxAdapter:ResolveRangedLaunch(source, spec, request.Origin, nil)
 
 		local range = math.max(1, spec.Range or 30.0)
 		local speed = math.max(1, spec.ProjectileSpeed or 60.0)
-		local radius = math.max(0.25, spec.Radius or 1.5)
+		local radius = math.max(spec.Radius or 1.5, MIN_PROJECTILE_SWEEP_RADIUS)
 		local maxLifetime = range / speed
 		local includeAllies = spec.IncludeAllies == true
 		local maxTargets = spec.MaxTargets
@@ -825,7 +808,18 @@ function LiveHitboxAdapter.LaunchProjectile(
 		local assetId = request.ProjectileId or "DefaultProjectile"
 		local runtimeId = string.format("%s_%d", assetId, _projectileSeq)
 
-		local carrier = AssetRegistry:GetProjectileModel(assetId, spec)
+		local carrierSpec: CombatTypes.HitboxSpec = {
+			Shape = spec.Shape,
+			Size = spec.Size,
+			Radius = radius,
+			Range = range,
+			AngleDegrees = spec.AngleDegrees,
+			ProjectileSpeed = speed,
+			Offset = spec.Offset,
+			MaxTargets = maxTargets,
+			IncludeAllies = includeAllies,
+		}
+		local carrier = AssetRegistry:GetProjectileModel(assetId, carrierSpec)
 		carrier.Name = runtimeId
 		local primary = carrier.PrimaryPart
 		if primary == nil then
@@ -837,6 +831,18 @@ function LiveHitboxAdapter.LaunchProjectile(
 			return
 		end
 
+		-- Enforce minimum Spherecast sweep radius on all carrier DmgPoints (including custom models).
+		for _, desc in ipairs(carrier:GetDescendants()) do
+			if (desc:IsA("Attachment") or desc:IsA("Bone")) and (desc:HasTag("DmgPoint") or desc.Name == "DmgPoint") then
+				desc:SetAttribute("CastType", "Spherecast")
+				local existingRad = desc:GetAttribute("CastRadius")
+				local enforcedRad = if typeof(existingRad) == "number"
+					then math.max(existingRad, radius)
+					else radius
+				desc:SetAttribute("CastRadius", enforcedRad)
+			end
+		end
+
 		local startCFrame = CFrame.lookAt(spawnPos, spawnPos + launchDir)
 		primary.CFrame = startCFrame
 		carrier.Parent = getOrCreateProjectilesFolder()
@@ -846,6 +852,12 @@ function LiveHitboxAdapter.LaunchProjectile(
 
 		local hitbox = ShapecastHitbox.new(carrier, projParams)
 		hitbox:SetResolution(HITBOX_RESOLUTION)
+		hitbox:SetCastData({
+			CastType = "Spherecast",
+			Radius = radius,
+			Size = Vector3.new(radius * 2, radius * 2, radius * 2),
+			CFrame = CFrame.identity,
+		})
 
 		local hitEntityIds: { [string]: boolean } = {}
 		local hitsCount = 0

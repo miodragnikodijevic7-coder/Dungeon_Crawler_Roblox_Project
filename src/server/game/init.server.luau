@@ -26,6 +26,7 @@ local CombatController = require(script.Combat.CombatController)
 local HitboxService = require(script.Combat.HitboxService)
 local WeaponComboEngine = require(script.Combat.WeaponComboEngine)
 
+local ArenaBridge = require(script.Presentation.ArenaBridge)
 local LiveHitboxAdapter = require(script.Presentation.LiveHitboxAdapter)
 local WorldBridge = require(script.Presentation.WorldBridge)
 
@@ -50,9 +51,10 @@ local _combatApi = CombatController:Init({
 	RunBus = runBus,
 })
 
--- 2b. Register LiveHitboxAdapter into HitboxService & initialize WorldBridge for live 3D gameplay.
+-- 2b. Register LiveHitboxAdapter into HitboxService & initialize WorldBridge + ArenaBridge for live 2.5D gameplay.
 HitboxService:SetLiveAdapter(LiveHitboxAdapter)
 WorldBridge:Init()
+ArenaBridge:Init(runBus)
 
 -- 3. Bind Build Systems & WeaponComboEngine / EncounterResolver dependencies cleanly.
 CombatController:SetScrollHandler(function(
@@ -89,6 +91,7 @@ RunDirector:Init({
 
 RunDirector:SetStateSyncCallback(function(snapshot: RunDirector.RunStateSnapshot)
 	_latestSnapshot = snapshot
+	ArenaBridge:OnRunStateSync(snapshot)
 	gameRemotes.RunStateSync:FireAllClients({
 		State = snapshot,
 	})
@@ -186,6 +189,14 @@ gameRemotes.MapAction.OnServerEvent:Connect(function(player: Player, rawAction: 
 			local completeOk, _, completeErr = RunDirector:CompleteCurrentNode({ Victory = true })
 			ok = completeOk
 			err = completeErr
+		else
+			err = "StudioDebugOnly"
+		end
+	elseif rawAction == "StudioStepRoom" then
+		if RunService:IsStudio() then
+			local stepOk, stepErr = ArenaBridge:HandleStudioStepRoom()
+			ok = stepOk
+			err = stepErr
 		else
 			err = "StudioDebugOnly"
 		end

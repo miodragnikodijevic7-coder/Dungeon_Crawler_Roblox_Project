@@ -1,13 +1,12 @@
 --!strict
 
--- Game client input controller.
+-- Game client input controller (2.5D character-facing aim; zero mouse/camera raycasting).
 -- Maps M1, M2, Q (Dash), F (Parry), and 1/2 (Scroll1/Scroll2) to CombatIntent RemoteEvent
--- with live mouse/cursor world TargetPosition raycasting (and MoveDirection for Dash).
+-- strictly using the local character's HumanoidRootPart facing (and MoveDirection for Dash).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
-local Workspace = game:GetService("Workspace")
 
 local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
 
@@ -19,123 +18,52 @@ export type IntentPayload = {
 	TargetPosition: Vector3?,
 }
 
-local DEFAULT_AIM_DISTANCE = 60
-local MAX_AIM_RAY_DISTANCE = 250
+local DEFAULT_FACING_TARGET_RANGE = 14
 
 local _inputConn: RBXScriptConnection? = nil
 local _combatIntentRemote: RemoteEvent? = nil
 
-local function buildAimRaycastParams(character: Model?): RaycastParams
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.RespectCanCollide = false
-
-	local exclude: { Instance } = {}
-	if character ~= nil then
-		table.insert(exclude, character)
+local function flattenXZ(vec: Vector3): Vector3
+	local flat = Vector3.new(vec.X, 0, vec.Z)
+	if flat.Magnitude > 1e-4 then
+		return flat.Unit
 	end
-	local vfxFolder = Workspace:FindFirstChild("CombatVfx")
-	if vfxFolder ~= nil then
-		table.insert(exclude, vfxFolder)
-	end
-	local projFolder = Workspace:FindFirstChild("CombatProjectiles")
-	if projFolder ~= nil then
-		table.insert(exclude, projFolder)
-	end
-
-	params.FilterDescendantsInstances = exclude
-	return params
+	return Vector3.new(0, 0, -1)
 end
 
-local function computeMouseWorldTarget(origin: CFrame?, character: Model?): Vector3?
-	local camera = Workspace.CurrentCamera
-	if camera == nil then
-		return nil
-	end
-
-	local mouseLocation = UserInputService:GetMouseLocation()
-	local unitRay = camera:ViewportPointToRay(mouseLocation.X, mouseLocation.Y)
-	local rayDir = unitRay.Direction
-	if rayDir.Magnitude < 1e-4 then
-		return nil
-	end
-
-	local rayParams = buildAimRaycastParams(character)
-	local hit = Workspace:Raycast(unitRay.Origin, rayDir.Unit * MAX_AIM_RAY_DISTANCE, rayParams)
-	if hit ~= nil then
-		return hit.Position
-	end
-
-	-- Fallback: intersect horizontal plane at character height when aiming toward open sky/horizon.
-	if origin ~= nil and math.abs(rayDir.Y) > 1e-4 then
-		local planeT = (origin.Position.Y - unitRay.Origin.Y) / rayDir.Y
-		if planeT > 0 and planeT <= MAX_AIM_RAY_DISTANCE then
-			return unitRay.Origin + rayDir * planeT
-		end
-	end
-
-	return unitRay.Origin + rayDir.Unit * DEFAULT_AIM_DISTANCE
-end
-
-local function getAimSnapshot(intent: ClientCombatIntent): (CFrame?, Vector3?, Vector3?)
-	local origin: CFrame? = nil
-	local direction: Vector3? = nil
-	local character: Model? = nil
-	local humanoid: Humanoid? = nil
-
+local function getCharacterFacingSnapshot(intent: ClientCombatIntent): (CFrame?, Vector3?, Vector3?)
 	local localPlayer = Players.LocalPlayer
-	if localPlayer ~= nil then
-		character = localPlayer.Character
-		if character ~= nil then
-			local hrp = character:FindFirstChild("HumanoidRootPart")
-			if hrp ~= nil and hrp:IsA("BasePart") then
-				origin = hrp.CFrame
-				direction = hrp.CFrame.LookVector
-			end
-			local hum = character:FindFirstChildOfClass("Humanoid")
-			if hum ~= nil then
-				humanoid = hum
-			end
-		end
+	if localPlayer == nil then
+		return nil, nil, nil
 	end
 
-	local targetPosition = computeMouseWorldTarget(origin, character)
+	local character = localPlayer.Character
+	if character == nil then
+		return nil, nil, nil
+	end
+
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	if hrp == nil or not hrp:IsA("BasePart") then
+		return nil, nil, nil
+	end
+
+	local origin = hrp.CFrame
+	local flatLook = flattenXZ(hrp.CFrame.LookVector)
+	local direction = flatLook
+	local targetPosition: Vector3? = nil
 
 	if intent == "Dash" then
-		-- Dash prefers active WASD movement direction; falls back to flattened look/aim direction.
+		-- Dash prefers active movement input; falls back to character's flattened facing direction.
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
 		if humanoid ~= nil and humanoid.MoveDirection.Magnitude > 0.1 then
 			local flatMove = Vector3.new(humanoid.MoveDirection.X, 0, humanoid.MoveDirection.Z)
 			if flatMove.Magnitude > 1e-4 then
 				direction = flatMove.Unit
 			end
-		elseif origin ~= nil and targetPosition ~= nil then
-			local flatAim = Vector3.new(targetPosition.X - origin.Position.X, 0, targetPosition.Z - origin.Position.Z)
-			if flatAim.Magnitude > 1e-3 then
-				direction = flatAim.Unit
-			end
 		end
-	else
-		if origin ~= nil and targetPosition ~= nil then
-			local aimDelta = targetPosition - origin.Position
-			if aimDelta.Magnitude > 1e-3 then
-				direction = aimDelta.Unit
-			end
-		else
-			local camera = Workspace.CurrentCamera
-			if camera ~= nil then
-				local camLook = camera.CFrame.LookVector
-				if camLook.Magnitude > 1e-4 then
-					direction = camLook.Unit
-				end
-				if origin == nil then
-					origin = camera.CFrame
-				end
-			end
-		end
-	end
-
-	if targetPosition == nil and origin ~= nil and direction ~= nil then
-		targetPosition = origin.Position + direction * DEFAULT_AIM_DISTANCE
+	elseif intent ~= "Parry" then
+		-- Strictly character-facing forward point (never mouse or camera raycast).
+		targetPosition = hrp.Position + flatLook * DEFAULT_FACING_TARGET_RANGE
 	end
 
 	return origin, direction, targetPosition
@@ -156,7 +84,7 @@ function InputController:SendIntent(intent: ClientCombatIntent, payloadOverride:
 	if payloadOverride ~= nil then
 		payload = payloadOverride
 	else
-		local origin, direction, targetPosition = getAimSnapshot(intent)
+		local origin, direction, targetPosition = getCharacterFacingSnapshot(intent)
 		payload = {
 			Origin = origin,
 			Direction = direction,

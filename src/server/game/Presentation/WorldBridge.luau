@@ -29,6 +29,9 @@ local ScrollService = require(script.Parent.Parent.Systems.ScrollService)
 
 local LiveHitboxAdapter = require(script.Parent.LiveHitboxAdapter)
 
+export type EnemySpawnProvider = (slotIndex: number, entity: CombatTypes.Entity) -> CFrame?
+export type PlayerSpawnProvider = (player: Player) -> CFrame?
+
 export type HudSnapshot = {
 	EntityId: string,
 	CombatState: CombatTypes.CombatState,
@@ -118,6 +121,11 @@ local MONSTER_DEATH_LINGER_SECONDS = 0.45
 local _initialized = false
 local _proceduralWeaponSwingEnabled = true
 local _studioDummiesSpawned = false
+local _startClearingActive = false
+local _dummyGeneration = 0
+local _enemySpawnSlotCounter = 0
+local _enemySpawnProvider: EnemySpawnProvider? = nil
+local _playerSpawnProvider: PlayerSpawnProvider? = nil
 local _encounterFolder: Folder? = nil
 local _runStateSyncRemote: RemoteEvent? = nil
 local _presentationHandle: CombatTypes.DisconnectHandle? = nil
@@ -129,6 +137,7 @@ local _dashImpulseByEntityId: { [string]: DashImpulseState } = {}
 local _hudDirtyByEntityId: { [string]: boolean } = {}
 local _monsterVisualsById: { [string]: MonsterVisualEntry } = {}
 local _dummySpecsByEntityId: { [string]: DummySpawnSpec } = {}
+local _assignedMonsterSlotByEntityId: { [string]: number } = {}
 
 local function getOrCreateEncounterFolder(): Folder
 	if _encounterFolder ~= nil and _encounterFolder.Parent ~= nil then
@@ -550,7 +559,7 @@ local function updateMonsterBillboard(entry: MonsterVisualEntry, entity: CombatT
 	local maxHpInt = math.max(1, math.floor(entity.MaxHP + 0.5))
 	local shieldInt = math.floor(entity.Shield + 0.5)
 	local poiseInt = math.floor(entity.Poise + 0.5)
-	local maxPoiseInt = math.max(1, math.floor(entity.MaxPoise + 0.5))
+	local _maxPoiseInt = math.max(1, math.floor(entity.MaxPoise + 0.5))
 
 	local stateKey = string.format("%d|%d|%d|%d|%s", hpInt, maxHpInt, shieldInt, poiseInt, entity.CombatState)
 	if entry.LastStateKey == stateKey then
@@ -579,6 +588,16 @@ local function updateMonsterBillboard(entry: MonsterVisualEntry, entity: CombatT
 	if typeof(baseName) == "string" then
 		entry.NameLabel.Text = if entity.CombatState == "Staggered" then (baseName .. " [STAGGERED]") else baseName
 	end
+end
+
+local function computeModelBottomOffset(model: Model, primary: BasePart): number
+	local bbCF, bbSize = model:GetBoundingBox()
+	local bottomY = bbCF.Position.Y - bbSize.Y * 0.5
+	return math.max(primary.Size.Y * 0.5, primary.Position.Y - bottomY)
+end
+
+local function alignCFrameToSurface(surfaceCF: CFrame, bottomOffset: number): CFrame
+	return CFrame.new(surfaceCF.Position + Vector3.new(0, bottomOffset, 0)) * surfaceCF.Rotation
 end
 
 local function ensureMonsterMirrored(entity: CombatTypes.Entity): MonsterVisualEntry?
@@ -615,8 +634,22 @@ local function ensureMonsterMirrored(entity: CombatTypes.Entity): MonsterVisualE
 		return nil
 	end
 
-	-- Keep graybox/mirror monster PrimaryPart anchored in Pass 1 so static encounters & dummies stand cleanly on platforms.
+	-- Keep graybox/mirror monster PrimaryPart anchored in Pass 1/2A so static encounters & dummies stand cleanly on platforms.
 	primary.Anchored = true
+
+	-- Route non-dummy encounter monsters onto the active arena's EnemySpawn_1..6 markers (syncing both rig and entity.CFrame).
+	local enemySpawnProvider = _enemySpawnProvider
+	if not isDummy and enemySpawnProvider ~= nil and _assignedMonsterSlotByEntityId[entity.Id] == nil then
+		_enemySpawnSlotCounter += 1
+		local slotIndex = _enemySpawnSlotCounter
+		_assignedMonsterSlotByEntityId[entity.Id] = slotIndex
+		local rawSpawnCF = enemySpawnProvider(slotIndex, entity)
+		if rawSpawnCF ~= nil then
+			local bottomOffset = computeModelBottomOffset(model, primary)
+			entity.CFrame = alignCFrameToSurface(rawSpawnCF, bottomOffset)
+		end
+	end
+
 	model:PivotTo(entity.CFrame)
 	model.Parent = getOrCreateEncounterFolder()
 
@@ -646,6 +679,7 @@ local function ensureMonsterMirrored(entity: CombatTypes.Entity): MonsterVisualE
 end
 
 local function destroyMonsterVisual(entityId: string): ()
+	_assignedMonsterSlotByEntityId[entityId] = nil
 	local entry = _monsterVisualsById[entityId]
 	if entry == nil then
 		return
@@ -671,6 +705,103 @@ local function spawnSingleTrainingDummy(spec: DummySpawnSpec): CombatTypes.Entit
 	_dummySpecsByEntityId[dummy.Id] = spec
 	ensureMonsterMirrored(dummy)
 	return dummy
+end
+
+local function despawnTrainingDummiesInternal(): ()
+	_dummyGeneration += 1
+	_studioDummiesSpawned = false
+
+	local dummyIds: { string } = {}
+	local seen: { [string]: boolean } = {}
+	for entityId in pairs(_dummySpecsByEntityId) do
+		seen[entityId] = true
+		table.insert(dummyIds, entityId)
+	end
+	for _, entity in ipairs(EntityManager:GetAllEntities()) do
+		if entity.Kind == "Monster" and entity.Tags["TrainingDummy"] == true and not seen[entity.Id] then
+			seen[entity.Id] = true
+			table.insert(dummyIds, entity.Id)
+		end
+	end
+
+	table.clear(_dummySpecsByEntityId)
+	for _, entityId in ipairs(dummyIds) do
+		destroyMonsterVisual(entityId)
+		EntityManager:RemoveEntity(entityId)
+	end
+
+	local folder = Workspace:FindFirstChild(ENCOUNTER_FOLDER_NAME)
+	if folder ~= nil then
+		local fallbackPlatform = folder:FindFirstChild("TrainingPlatform_Elevated")
+		if fallbackPlatform ~= nil then
+			fallbackPlatform:Destroy()
+		end
+	end
+end
+
+local function spawnStartClearingDummiesAtMarkers(groundMarkerCF: CFrame, elevatedMarkerCF: CFrame): ()
+	if not RunService:IsStudio() or not _startClearingActive or _studioDummiesSpawned then
+		return
+	end
+
+	-- Never spawn training dummies if real encounter monsters already exist.
+	for _, e in ipairs(EntityManager:GetAllEntities()) do
+		if e.Kind == "Monster" and e.Tags["TrainingDummy"] ~= true and e.CombatState ~= "Dead" and e.HP > 0 then
+			return
+		end
+	end
+
+	_studioDummiesSpawned = true
+	local folder = getOrCreateEncounterFolder()
+
+	-- Training dummy graybox StandPost extends 3.8 studs below torso center.
+	local dummyBottomOffset = 3.8
+
+	local groundCF = alignCFrameToSurface(groundMarkerCF, dummyBottomOffset)
+	spawnSingleTrainingDummy({
+		ContentId = "TrainingDummy_Ground",
+		DisplayName = "Training Dummy (Melee)",
+		CFrame = groundCF,
+		IsElevated = false,
+	})
+
+	-- If the Start arena already provides a raised ledge at EnemySpawn_2 (Y > 1.0), stand directly on it;
+	-- otherwise provide a fallback +5m platform for custom flat arenas.
+	local resolvedElevatedSurfaceCF = elevatedMarkerCF
+	local existingPlatform = folder:FindFirstChild("TrainingPlatform_Elevated")
+	if existingPlatform ~= nil then
+		existingPlatform:Destroy()
+	end
+	if elevatedMarkerCF.Position.Y <= 1.0 then
+		local platformHeight = 4.8
+		local platform = Instance.new("Part")
+		platform.Name = "TrainingPlatform_Elevated"
+		platform.Size = Vector3.new(7, platformHeight, 7)
+		platform.Color = Color3.fromRGB(92, 102, 118)
+		platform.Material = Enum.Material.Concrete
+		platform.TopSurface = Enum.SurfaceType.Smooth
+		platform.BottomSurface = Enum.SurfaceType.Smooth
+		platform.Anchored = true
+		platform.CanCollide = true
+		platform.CanQuery = true
+		platform.CFrame = CFrame.new(
+			elevatedMarkerCF.Position.X,
+			elevatedMarkerCF.Position.Y + platformHeight * 0.5,
+			elevatedMarkerCF.Position.Z
+		)
+		platform.Parent = folder
+		resolvedElevatedSurfaceCF = CFrame.new(
+			elevatedMarkerCF.Position + Vector3.new(0, platformHeight, 0)
+		) * elevatedMarkerCF.Rotation
+	end
+
+	local elevatedCF = alignCFrameToSurface(resolvedElevatedSurfaceCF, dummyBottomOffset)
+	spawnSingleTrainingDummy({
+		ContentId = "TrainingDummy_Elevated",
+		DisplayName = "Training Dummy (+5m Ranged)",
+		CFrame = elevatedCF,
+		IsElevated = true,
+	})
 end
 
 local function findGroundHeight(samplePos: Vector3, fallbackY: number): number
@@ -699,8 +830,16 @@ local function spawnStudioTrainingDummiesIfNeeded(playerRoot: BasePart): ()
 	if not RunService:IsStudio() or _studioDummiesSpawned then
 		return
 	end
+	-- When ArenaBridge manages rooms, Training Dummies are strictly restricted to the initial Start clearing.
+	if _enemySpawnProvider ~= nil then
+		if not _startClearingActive then
+			return
+		end
+		-- ArenaBridge spawns dummies directly onto EnemySpawn_1 / EnemySpawn_2 once the Start clearing is mounted.
+		return
+	end
 
-	-- Only auto-spawn if no monsters exist yet in EntityManager.
+	-- Legacy standalone fallback (no ArenaBridge active): spawn relative to player root.
 	for _, e in ipairs(EntityManager:GetAllEntities()) do
 		if e.Kind == "Monster" and e.CombatState ~= "Dead" and e.HP > 0 then
 			return
@@ -728,8 +867,7 @@ local function spawnStudioTrainingDummiesIfNeeded(playerRoot: BasePart): ()
 		IsElevated = false,
 	})
 
-	-- 2. Elevated Training Dummy: 18 studs ahead (+3.5 studs right for clear line of sight), elevated +5 studs on a platform
-	--    so both melee swings AND Y-ignored auto-pitch ranged casts can be tested immediately on Play.
+	-- 2. Elevated Training Dummy: 18 studs ahead (+3.5 studs right for clear line of sight), elevated +5 studs on a platform.
 	local elevatedBasePos = originPos + fwdXZ * 18 + rightXZ * 3.5
 	local elevGroundY = findGroundHeight(elevatedBasePos, fallbackGroundY)
 	local platformHeight = 5.0
@@ -761,6 +899,32 @@ local function spawnStudioTrainingDummiesIfNeeded(playerRoot: BasePart): ()
 		CFrame = CFrame.lookAt(elevatedDummyPos, elevatedLookTarget),
 		IsElevated = true,
 	})
+end
+
+local function teleportBindingToSurfaceCFrame(binding: PlayerRigBinding, surfaceCF: CFrame): boolean
+	local character = binding.Character
+	local hrp = binding.RootPart
+	if character == nil or character.Parent == nil or hrp == nil or hrp.Parent == nil then
+		return false
+	end
+
+	local hrpOffsetY = 3.2
+	local humanoid = binding.Humanoid
+	if humanoid ~= nil and humanoid.Parent ~= nil then
+		hrpOffsetY = math.max(2.6, humanoid.HipHeight + hrp.Size.Y * 0.5 + 0.35)
+	end
+
+	_dashImpulseByEntityId[binding.EntityId] = nil
+	local placedCF = CFrame.new(surfaceCF.Position + Vector3.new(0, hrpOffsetY, 0)) * surfaceCF.Rotation
+	character:PivotTo(placedCF)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+
+	local entity = EntityManager:GetEntity(binding.EntityId)
+	if entity ~= nil then
+		entity.CFrame = hrp.CFrame
+	end
+	return true
 end
 
 local function grantStudioTestScrollsIfEmpty(entity: CombatTypes.Entity): ()
@@ -846,6 +1010,22 @@ local function bindPlayerCharacter(binding: PlayerRigBinding, character: Model):
 		_dashImpulseByEntityId[entity.Id] = nil
 		LiveHitboxAdapter:BindWeaponModel(entity.Id, nil)
 	end)
+
+	-- Place newly spawned character onto the active arena's PlayerSpawn_1..3 (facing +X into the room).
+	if _playerSpawnProvider ~= nil then
+		local spawnCF = _playerSpawnProvider(binding.Player)
+		if spawnCF ~= nil then
+			teleportBindingToSurfaceCFrame(binding, spawnCF)
+			task.defer(function()
+				if binding.Character == character and binding.RootPart == hrp and hrp.Parent ~= nil and _playerSpawnProvider ~= nil then
+					local deferredCF = _playerSpawnProvider(binding.Player)
+					if deferredCF ~= nil and (hrp.Position - deferredCF.Position).Magnitude > 6.0 then
+						teleportBindingToSurfaceCFrame(binding, deferredCF)
+					end
+				end
+			end)
+		end
+	end
 
 	spawnStudioTrainingDummiesIfNeeded(hrp)
 	markEntityHudDirty(entity.Id)
@@ -1063,14 +1243,18 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 				end
 			end
 
-			-- Auto-respawn Studio Training Dummies cleanly after a short delay.
+			-- Auto-respawn Studio Training Dummies cleanly ONLY while still in the Start clearing.
 			local dummySpec = _dummySpecsByEntityId[victimId]
 			if dummySpec ~= nil then
 				_dummySpecsByEntityId[victimId] = nil
+				local capturedGen = _dummyGeneration
 				task.delay(DUMMY_RESPAWN_SECONDS, function()
 					destroyMonsterVisual(victimId)
 					EntityManager:RemoveEntity(victimId)
-					if _initialized then
+					local allowRespawn = _initialized
+						and _dummyGeneration == capturedGen
+						and (_enemySpawnProvider == nil or _startClearingActive)
+					if allowRespawn then
 						spawnSingleTrainingDummy(dummySpec)
 					end
 				end)
@@ -1104,6 +1288,84 @@ local WorldBridge = {}
 
 function WorldBridge:SetProceduralWeaponSwingEnabled(enabled: boolean): ()
 	_proceduralWeaponSwingEnabled = enabled
+end
+
+function WorldBridge:SetEnemySpawnProvider(provider: EnemySpawnProvider?): ()
+	_enemySpawnProvider = provider
+end
+
+function WorldBridge:SetPlayerSpawnProvider(provider: PlayerSpawnProvider?): ()
+	_playerSpawnProvider = provider
+end
+
+function WorldBridge:SetStartClearingActive(active: boolean): ()
+	_startClearingActive = active
+	if not active then
+		despawnTrainingDummiesInternal()
+	end
+end
+
+function WorldBridge:SpawnStartTrainingDummies(groundMarkerCF: CFrame, elevatedMarkerCF: CFrame): ()
+	spawnStartClearingDummiesAtMarkers(groundMarkerCF, elevatedMarkerCF)
+end
+
+function WorldBridge:DespawnTrainingDummies(): ()
+	despawnTrainingDummiesInternal()
+end
+
+function WorldBridge:ResetEnemySpawnSlots(): ()
+	_enemySpawnSlotCounter = 0
+	table.clear(_assignedMonsterSlotByEntityId)
+end
+
+function WorldBridge:TeleportPlayerToCFrame(player: Player, surfaceCF: CFrame): boolean
+	local binding = _playerBindingsByUserId[player.UserId]
+	if binding ~= nil then
+		return teleportBindingToSurfaceCFrame(binding, surfaceCF)
+	end
+	local character = player.Character
+	if character == nil or character.Parent == nil then
+		return false
+	end
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	if hrp == nil or not hrp:IsA("BasePart") then
+		return false
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local hrpOffsetY = if humanoid ~= nil
+		then math.max(2.6, humanoid.HipHeight + hrp.Size.Y * 0.5 + 0.35)
+		else 3.2
+	local placedCF = CFrame.new(surfaceCF.Position + Vector3.new(0, hrpOffsetY, 0)) * surfaceCF.Rotation
+	character:PivotTo(placedCF)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	return true
+end
+
+function WorldBridge:PlaceActiveMonstersOnArena(): ()
+	if not _initialized then
+		return
+	end
+	local enemySpawnProvider = _enemySpawnProvider
+	for _, entity in ipairs(EntityManager:GetAllEntities()) do
+		if entity.Kind == "Monster" and entity.Tags["TrainingDummy"] ~= true and entity.CombatState ~= "Dead" and entity.HP > 0 then
+			local visual = ensureMonsterMirrored(entity)
+			if visual ~= nil and enemySpawnProvider ~= nil and _assignedMonsterSlotByEntityId[entity.Id] == nil then
+				_enemySpawnSlotCounter += 1
+				local slotIndex = _enemySpawnSlotCounter
+				_assignedMonsterSlotByEntityId[entity.Id] = slotIndex
+				local rawSpawnCF = enemySpawnProvider(slotIndex, entity)
+				if rawSpawnCF ~= nil then
+					local bottomOffset = computeModelBottomOffset(visual.Model, visual.PrimaryPart)
+					local placedCF = alignCFrameToSurface(rawSpawnCF, bottomOffset)
+					entity.CFrame = placedCF
+					visual.BaseCFrame = placedCF
+					visual.RecoilOffset = Vector3.zero
+					visual.Model:PivotTo(placedCF)
+				end
+			end
+		end
+	end
 end
 
 function WorldBridge:Init(): ()
@@ -1338,8 +1600,14 @@ function WorldBridge:Reset(): ()
 	table.clear(_dashImpulseByEntityId)
 	table.clear(_hudDirtyByEntityId)
 	table.clear(_dummySpecsByEntityId)
+	table.clear(_assignedMonsterSlotByEntityId)
 	LiveHitboxAdapter:Reset()
 	_studioDummiesSpawned = false
+	_startClearingActive = false
+	_dummyGeneration += 1
+	_enemySpawnSlotCounter = 0
+	_enemySpawnProvider = nil
+	_playerSpawnProvider = nil
 	_initialized = false
 end
 

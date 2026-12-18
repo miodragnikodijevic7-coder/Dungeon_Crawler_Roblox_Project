@@ -55,16 +55,15 @@ Every 3D Weapon model (`Assets/Weapons/<WeaponId>`) and Monster rig (`Assets/Mon
 
 ## 4. Ranged Weapon & Scroll Contract (Y-Ignored Auto-Pitch, Zero Prediction)
 
-### 4.1 Aiming Rule (2D XZ Direction -> Exact 3D Elevation Lock)
-Players aim strictly in the horizontal plane (XZ). Elevation differences (slopes, ledges, tall/flying enemies) are resolved automatically at the moment of firing—**with ZERO velocity prediction or movement leading**:
+### 4.1 Aiming Rule (2.5D Character-Facing XZ Corridor -> Exact 3D Elevation Lock)
+Players aim strictly by **character facing** in the horizontal plane (XZ)—never by mouse or camera raycasting. Elevation differences (slopes, ledges, tall/flying enemies) and 2.5D Z-depth/lateral offsets are resolved automatically at the moment of firing—**with ZERO velocity prediction or movement leading**:
 
-1. **Extract Horizontal Aim Vector (`aimXZ`):**
-   - Given `spawnPos` (weapon `VfxTip` world position, or `origin.Position`) and `rawAimPos` (player's cursor world point or forward look point):
-   - Flatten to XZ: `flatDelta = Vector3.new(rawAimPos.X - spawnPos.X, 0, rawAimPos.Z - spawnPos.Z)`.
-   - If `flatDelta.Magnitude < 1e-3`, fall back to flattened `origin.LookVector` on XZ.
-   - `aimXZ = flatDelta.Unit`.
-2. **Vertical-Column Corridor Scan (Ignores Y):**
-   - Define horizontal corridor tolerance: `corridorHalfWidth = math.max(spec.Radius or 2.5, 2.0)` (or optional cone angle `spec.AngleDegrees` if set).
+1. **Extract Origin & Horizontal Facing Vector (`spawnPos`, `aimXZ`):**
+   - Originate directly from the attacker's `HumanoidRootPart.Position` (falling back to `origin.Position` / `source.CFrame.Position` if no HRP exists).
+   - Flatten the attacker's `HumanoidRootPart.CFrame.LookVector` onto XZ: `flatLook = Vector3.new(look.X, 0, look.Z)`.
+   - `aimXZ = flatLook.Unit` (fallback `Vector3.new(0, 0, -1)` if degenerate). Mouse cursor world positions are never used.
+2. **Vertical-Column 2.5D Corridor Scan (Ignores Y, 6-Stud Lateral/Z Forgiveness):**
+   - Define horizontal corridor tolerance using `MIN_CORRIDOR_HALF_WIDTH = 6.0` (tunable constant in `LiveHitboxAdapter`): `corridorHalfWidth = math.max(spec.Radius or 2.5, MIN_CORRIDOR_HALF_WIDTH)` (or optional cone angle `spec.AngleDegrees` if wider).
    - Iterate all living hostile entities (or allies if `IncludeAllies`) from `EntityManager:GetAllEntities()`:
      - Let `targetPos = target.CFrame.Position` (center mass / torso; NO velocity added).
      - Compute 2D horizontal vector: `toTargetXZ = Vector3.new(targetPos.X - spawnPos.X, 0, targetPos.Z - spawnPos.Z)`.
@@ -73,7 +72,7 @@ Players aim strictly in the horizontal plane (XZ). Elevation differences (slopes
      - Lateral perpendicular offset from aim line: `lateralDist = (toTargetXZ - aimXZ * forwardDist).Magnitude`.
      - **Corridor Check:** Accept if `lateralDist <= corridorHalfWidth + targetHitRadius` (regardless of `targetPos.Y - spawnPos.Y`!).
    - **Target Selection:** Among accepted targets, pick the **nearest along the aim corridor** (lowest `forwardDist`; tie-break by lowest `lateralDist`).
-3. **Compute Locked 3D Launch Direction (`launchDir`):**
+3. **Compute Locked 3D Launch Direction (`launchDir`) & Sweep Floor:**
    - **If a target was found:**
      ```luau
      launchDir = (selectedTargetCenter - spawnPos).Unit
@@ -83,6 +82,7 @@ Players aim strictly in the horizontal plane (XZ). Elevation differences (slopes
      ```luau
      launchDir = aimXZ -- perfectly flat (Y = 0)
      ```
+   - Ranged projectile `Spherecast` sweeps enforce a minimum radius of `MIN_PROJECTILE_SWEEP_RADIUS = 2.25` (`math.max(spec.Radius or 1.5, MIN_PROJECTILE_SWEEP_RADIUS)`).
 
 ### 4.2 Projectile Execution via `ShapecastHitbox`
 1. Spawn (or pull from pool) a lightweight invisible server carrier `Part` (or cloned `Assets/Projectiles/<ProjectileId>` model with `DmgPoint` attachments, defaulting to a single `Spherecast` attachment of radius `spec.Radius or 1.5`).

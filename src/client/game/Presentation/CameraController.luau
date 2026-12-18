@@ -19,6 +19,8 @@ local Workspace = game:GetService("Workspace")
 local BiomePresentationRegistry = require(ReplicatedStorage.Shared.Assets.BiomePresentationRegistry)
 local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
 
+local InputController = require(script.Parent.Parent.InputController)
+
 type ArenaCameraBounds = {
 	MinX: number,
 	MaxX: number,
@@ -46,6 +48,7 @@ local _activePresetId: BiomePresentationRegistry.CameraPresetId = BiomePresentat
 
 local _stateActId: string? = nil
 local _stateActIndex: number? = nil
+local _localEntityId: string? = nil
 local _lastRoomGeneration: number = -1
 local _lastKnownRootPos: Vector3? = nil
 
@@ -356,10 +359,17 @@ local function computeVelocityLookAhead(
 	local velZ = vel.Z
 	local speedXZ = math.sqrt(velX * velX + velZ * velZ)
 
-	if speedXZ < 0.75 and humanoid ~= nil and humanoid.MoveDirection.Magnitude > 0.1 then
-		velX = humanoid.MoveDirection.X * moveSpeed
-		velZ = humanoid.MoveDirection.Z * moveSpeed
-		speedXZ = math.sqrt(velX * velX + velZ * velZ)
+	if speedXZ < 0.75 then
+		local liveDirXZ = InputController:GetLiveMoveDirectionXZ()
+		if liveDirXZ ~= nil then
+			velX = liveDirXZ.X * moveSpeed
+			velZ = liveDirXZ.Z * moveSpeed
+			speedXZ = math.sqrt(velX * velX + velZ * velZ)
+		elseif humanoid ~= nil and humanoid.MoveDirection.Magnitude > 0.1 then
+			velX = humanoid.MoveDirection.X * moveSpeed
+			velZ = humanoid.MoveDirection.Z * moveSpeed
+			speedXZ = math.sqrt(velX * velX + velZ * velZ)
+		end
 	end
 
 	if speedXZ < 0.75 then
@@ -482,27 +492,132 @@ local function updateCamera(dt: number): ()
 	camera.FieldOfView = _currentFov
 end
 
+local function resolveLocalEntityId(): string?
+	if _localEntityId ~= nil and _localEntityId ~= "" then
+		return _localEntityId
+	end
+	local localPlayer = Players.LocalPlayer
+	local char = if localPlayer ~= nil then localPlayer.Character else nil
+	if char ~= nil then
+		local rawId = char:GetAttribute("EntityId")
+		if typeof(rawId) == "string" and rawId ~= "" then
+			_localEntityId = rawId
+			return rawId
+		end
+	end
+	return nil
+end
+
+local function findEntityWorldPosition(entityId: unknown): Vector3?
+	if typeof(entityId) ~= "string" or entityId == "" then
+		return nil
+	end
+	for _, player in ipairs(Players:GetPlayers()) do
+		local char = player.Character
+		if char ~= nil and char:GetAttribute("EntityId") == entityId then
+			local hrp = char:FindFirstChild("HumanoidRootPart")
+			if hrp ~= nil and hrp:IsA("BasePart") then
+				return hrp.Position
+			end
+		end
+	end
+	local encounter = Workspace:FindFirstChild("ActiveEncounter")
+	if encounter ~= nil then
+		for _, child in ipairs(encounter:GetChildren()) do
+			if child:IsA("Model") and child:GetAttribute("EntityId") == entityId then
+				local primary = child.PrimaryPart or child:FindFirstChild("HumanoidRootPart")
+				if primary ~= nil and primary:IsA("BasePart") then
+					return primary.Position
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function isLocalPlayerParticipant(payload: { [string]: unknown }): boolean
+	local localId = resolveLocalEntityId()
+	if localId == nil then
+		return false
+	end
+	for _, field in ipairs({ "EntityId", "SourceId", "TargetId", "DefenderId", "AttackerId", "VictimId" }) do
+		if payload[field] == localId then
+			return true
+		end
+	end
+	return false
+end
+
+local function isWithinLocalProximity(payload: { [string]: unknown }, maxDist: number): boolean
+	local hrp, _ = getLocalRootPart()
+	if hrp == nil then
+		return false
+	end
+	local eventPos: Vector3? = if typeof(payload["Position"]) == "Vector3"
+		then payload["Position"] :: Vector3
+		else (
+			findEntityWorldPosition(payload["TargetId"])
+			or findEntityWorldPosition(payload["EntityId"])
+			or findEntityWorldPosition(payload["SourceId"])
+			or findEntityWorldPosition(payload["AttackerId"])
+		)
+	if eventPos == nil then
+		return false
+	end
+	return (eventPos - hrp.Position).Magnitude <= maxDist
+end
+
 local function handlePresentationEvent(eventType: unknown, rawPayload: unknown): ()
 	if typeof(eventType) ~= "string" or typeof(rawPayload) ~= "table" then
 		return
 	end
 	local payload = rawPayload :: { [string]: unknown }
 
-	if eventType == "WeaponCritical" then
-		addShakeImpulse(0.46)
+	if eventType == "ParrySuccess" then
+		if isLocalPlayerParticipant(payload) then
+			local isPerfect = payload["IsPerfect"] == true
+			addShakeImpulse(if isPerfect then 0.62 else 0.50)
+		end
+	elseif eventType == "ShieldBreak" then
+		if isLocalPlayerParticipant(payload) then
+			addShakeImpulse(0.48)
+		end
+	elseif eventType == "WeaponM2" then
+		if isLocalPlayerParticipant(payload) then
+			local rawCharge = payload["ChargeRatio"]
+			local chargeRatio = if typeof(rawCharge) == "number" then math.clamp(rawCharge :: number, 0, 1) else 0.4
+			addShakeImpulse(0.30 + chargeRatio * 0.24)
+		elseif isWithinLocalProximity(payload, 18.0) then
+			addShakeImpulse(0.14)
+		end
+	elseif eventType == "WeaponCritical" then
+		if isLocalPlayerParticipant(payload) then
+			addShakeImpulse(0.46)
+		elseif isWithinLocalProximity(payload, 20.0) then
+			addShakeImpulse(0.20)
+		end
 	elseif eventType == "PoiseBreak" then
-		addShakeImpulse(0.75)
+		if isLocalPlayerParticipant(payload) then
+			addShakeImpulse(0.75)
+		elseif isWithinLocalProximity(payload, 28.0) then
+			addShakeImpulse(0.38)
+		end
 	elseif eventType == "DamageApplied" then
 		local isCrit = payload["IsCritical"] == true
 		local poiseBroken = payload["PoiseBroken"] == true
 		local amount = if typeof(payload["Amount"]) == "number" then payload["Amount"] :: number else 0
-		if poiseBroken then
-			addShakeImpulse(0.58)
-		elseif isCrit then
-			addShakeImpulse(0.42)
-		elseif amount >= 25 then
-			local scaled = math.clamp((amount - 15) / 55, 0.20, 0.45)
-			addShakeImpulse(scaled)
+		if isLocalPlayerParticipant(payload) then
+			if poiseBroken then
+				addShakeImpulse(0.58)
+			elseif isCrit then
+				addShakeImpulse(0.42)
+			elseif amount >= 25 then
+				local scaled = math.clamp((amount - 15) / 55, 0.20, 0.45)
+				addShakeImpulse(scaled)
+			end
+		elseif amount >= 30 and isWithinLocalProximity(payload, 26.0) then
+			-- Subtle co-op proximity shake only for nearby Boss / heavy slams.
+			addShakeImpulse(math.clamp((amount - 20) / 80, 0.14, 0.30))
 		end
 	elseif eventType == "ArenaLoaded" then
 		_needsSnap = true
@@ -514,6 +629,13 @@ local function handleRunStateSync(rawSync: unknown): ()
 		return
 	end
 	local tbl = rawSync :: { [string]: unknown }
+	local hud = tbl["Hud"]
+	if typeof(hud) == "table" then
+		local entityId = (hud :: { [string]: unknown })["EntityId"]
+		if typeof(entityId) == "string" and entityId ~= "" then
+			_localEntityId = entityId
+		end
+	end
 	local state = tbl["State"]
 	if typeof(state) ~= "table" then
 		return

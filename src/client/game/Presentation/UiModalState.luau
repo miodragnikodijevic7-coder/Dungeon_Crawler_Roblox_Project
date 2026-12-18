@@ -6,7 +6,7 @@
 
 local Players = game:GetService("Players")
 
-export type ModalKey = "Map" | "Encounter" | "Campfire" | "Extraction"
+export type ModalKey = "Map" | "Encounter" | "Campfire" | "Extraction" | "Lobby"
 
 export type ModalChangeListener = (anyOpen: boolean, changedKey: ModalKey, isOpen: boolean) -> ()
 

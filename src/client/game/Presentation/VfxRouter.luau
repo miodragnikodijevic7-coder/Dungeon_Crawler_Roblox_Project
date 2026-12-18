@@ -13,6 +13,8 @@ local Workspace = game:GetService("Workspace")
 
 local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
 
+local AnimationRouter = require(script.Parent.AnimationRouter)
+
 type ArcSegment = {
 	Part: Part,
 	LocalOffset: CFrame,
@@ -71,6 +73,10 @@ local EQUIPPED_WEAPON_NAME = "EquippedWeapon"
 local EQUIPPED_WEAPON_L_NAME = "EquippedWeapon_L"
 local DEFAULT_CHARGE_COLOR_START = Color3.fromRGB(190, 220, 255)
 local DEFAULT_CHARGE_COLOR_MAX = Color3.fromRGB(255, 204, 86)
+local HIT_FLASH_DURATION_SECONDS = 0.10
+local HIT_FLASH_HIGHLIGHT_NAME = "CombatHitFlashHighlight"
+local HITSTOP_LIGHT_SECONDS = 0.035
+local HITSTOP_HEAVY_SECONDS = 0.055
 
 local DAMAGE_TYPE_COLORS: { [string]: Color3 } = {
 	Fire = Color3.fromRGB(255, 110, 38),
@@ -87,13 +93,17 @@ table.freeze(DAMAGE_TYPE_COLORS)
 
 local _running = false
 local _presentationConn: RBXScriptConnection? = nil
+local _stateSyncConn: RBXScriptConnection? = nil
 local _renderConn: RBXScriptConnection? = nil
 local _vfxFolder: Folder? = nil
+local _localEntityId: string? = nil
 local _trailTokensByKey: { [string]: number } = {}
 local _trailSeq = 0
 local _activeProjectiles: { [string]: LocalProjectile } = {}
 local _activeBeams: { ActiveBeam } = {}
 local _activeChargesByEntityId: { [string]: ActiveChargeVfx } = {}
+local _hitFlashByEntityId: { [string]: { Highlight: Highlight, Token: number } } = {}
+local _hitFlashSeq = 0
 
 local function getOrCreateVfxFolder(): Folder
 	if _vfxFolder ~= nil and _vfxFolder.Parent ~= nil then
@@ -495,7 +505,119 @@ local function spawnGroundRing(pos: Vector3, radius: number, color: Color3, dura
 	end)
 end
 
-local function spawnParryFlash(entityId: string, isPerfect: boolean, failed: boolean): ()
+local function resolveLocalEntityId(): string?
+	if _localEntityId ~= nil and _localEntityId ~= "" then
+		return _localEntityId
+	end
+	local localPlayer = Players.LocalPlayer
+	local char = if localPlayer ~= nil then localPlayer.Character else nil
+	if char ~= nil then
+		local rawId = char:GetAttribute("EntityId")
+		if typeof(rawId) == "string" and rawId ~= "" then
+			_localEntityId = rawId
+			return rawId
+		end
+	end
+	return nil
+end
+
+local function isMonsterModel(model: Model): boolean
+	local encounter = Workspace:FindFirstChild("ActiveEncounter")
+	return encounter ~= nil and model:IsDescendantOf(encounter)
+end
+
+local function clearEnemyHitFlash(entityId: string): ()
+	local entry = _hitFlashByEntityId[entityId]
+	if entry == nil then
+		return
+	end
+	_hitFlashByEntityId[entityId] = nil
+	if entry.Highlight.Parent ~= nil then
+		entry.Highlight:Destroy()
+	end
+end
+
+-- Crisp 0.10s white Highlight flash on enemies without clobbering weapon CombatChargeHighlight.
+local function triggerEnemyHitFlash(entityId: string): ()
+	local model = findEntityModelById(entityId)
+	if model == nil or not isMonsterModel(model) then
+		return
+	end
+
+	_hitFlashSeq += 1
+	local token = _hitFlashSeq
+	local existing = _hitFlashByEntityId[entityId]
+	local hl: Highlight
+	if existing ~= nil and existing.Highlight.Parent ~= nil then
+		hl = existing.Highlight
+		existing.Token = token
+	else
+		hl = Instance.new("Highlight")
+		hl.Name = HIT_FLASH_HIGHLIGHT_NAME
+		hl.Adornee = model
+		hl.DepthMode = Enum.HighlightDepthMode.Occluded
+		hl.Parent = model
+		_hitFlashByEntityId[entityId] = {
+			Highlight = hl,
+			Token = token,
+		}
+	end
+
+	hl.FillColor = Color3.fromRGB(255, 255, 255)
+	hl.FillTransparency = 0.25
+	hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+	hl.OutlineTransparency = 0.1
+
+	task.delay(HIT_FLASH_DURATION_SECONDS, function()
+		local current = _hitFlashByEntityId[entityId]
+		if current ~= nil and current.Token == token then
+			clearEnemyHitFlash(entityId)
+		end
+	end)
+end
+
+local function spawnParrySparkBurst(originPos: Vector3, isPerfect: boolean): ()
+	local sparkCount = if isPerfect then 12 else 8
+	local goldColor = Color3.fromRGB(255, 224, 96)
+	local whiteColor = Color3.fromRGB(255, 252, 232)
+	local maxDist = if isPerfect then 6.2 else 4.2
+	local duration = if isPerfect then 0.28 else 0.22
+
+	for i = 1, sparkCount do
+		local azimuth = ((i - 1) / sparkCount) * (math.pi * 2) + (math.random() - 0.5) * 0.25
+		local elev = ((i % 3) - 1) * 0.35 + (math.random() - 0.5) * 0.25
+		local dir = Vector3.new(math.cos(azimuth), elev, math.sin(azimuth)).Unit
+		local startPos = originPos + dir * 0.5
+		local endPos = originPos + dir * (maxDist * (0.75 + math.random() * 0.4))
+		local sparkColor = if i % 2 == 0 then whiteColor else goldColor
+		local streakLen = if isPerfect then 2.1 else 1.4
+		local streak = makeVfxPart(
+			"ParrySpark",
+			Vector3.new(0.14, 0.14, streakLen),
+			CFrame.lookAt(startPos, startPos + dir),
+			sparkColor,
+			0.04,
+			Enum.PartType.Block
+		)
+		local tween = TweenService:Create(
+			streak,
+			TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+			{
+				CFrame = CFrame.lookAt(endPos, endPos + dir),
+				Size = Vector3.new(0.04, 0.04, 0.25),
+				Transparency = 1,
+			}
+		)
+		tween:Play()
+		tween.Completed:Connect(function()
+			if streak.Parent ~= nil then
+				streak:Destroy()
+			end
+		end)
+	end
+end
+
+local function spawnParryFlash(entityId: string, isPerfect: boolean, failed: boolean, isSuccess: boolean?): ()
 	local model = findEntityModelById(entityId)
 	if model == nil then
 		return
@@ -535,6 +657,10 @@ local function spawnParryFlash(entityId: string, isPerfect: boolean, failed: boo
 		end
 	end)
 
+	if isSuccess == true then
+		spawnGroundRing(frontPos, if isPerfect then 5.8 else 4.2, color, if isPerfect then 0.32 else 0.24)
+		spawnParrySparkBurst(frontPos, isPerfect)
+	end
 	if isPerfect then
 		spawnExpandingBurst(frontPos, 0.8, 5.5, color, 0.30)
 	end
@@ -1080,6 +1206,12 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 			local color = resolveColorFromKey(vfxKey, nil, isCrit)
 			triggerWeaponTrail(entityId, windup, active, color, activeHand)
 
+			if eventType == "WeaponCritical" then
+				local localId = resolveLocalEntityId()
+				if localId ~= nil and entityId == localId then
+					AnimationRouter:TriggerHitstop(HITSTOP_HEAVY_SECONDS)
+				end
+			end
 			if isCrit or eventType == "WeaponM2" then
 				local pos = getEntityWorldPosition(entityId)
 				if pos ~= nil then
@@ -1118,10 +1250,18 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 			destroyLocalProjectile(projId, pos, false)
 		end
 	elseif eventType == "DamageApplied" then
+		local sourceId = if typeof(payload["SourceId"]) == "string" then payload["SourceId"] :: string else nil
 		local targetId = if typeof(payload["TargetId"]) == "string" then payload["TargetId"] :: string else nil
 		local amount = if typeof(payload["Amount"]) == "number" then payload["Amount"] :: number else 0
 		local damageType = if typeof(payload["DamageType"]) == "string" then payload["DamageType"] :: string else "Physical"
 		local isCrit = payload["IsCritical"] == true
+		if targetId ~= nil then
+			triggerEnemyHitFlash(targetId)
+		end
+		local localId = resolveLocalEntityId()
+		if localId ~= nil and sourceId == localId and targetId ~= localId then
+			AnimationRouter:TriggerHitstop(if isCrit then HITSTOP_HEAVY_SECONDS else HITSTOP_LIGHT_SECONDS)
+		end
 		local pos = getEntityWorldPosition(targetId)
 		if pos ~= nil then
 			local color = resolveColorFromKey(vfxKey, damageType, isCrit)
@@ -1161,7 +1301,11 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 		local defenderId = if typeof(payload["DefenderId"]) == "string" then payload["DefenderId"] :: string else nil
 		local isPerfect = payload["IsPerfect"] == true
 		if defenderId ~= nil then
-			spawnParryFlash(defenderId, isPerfect, false)
+			local localId = resolveLocalEntityId()
+			if localId ~= nil and defenderId == localId then
+				AnimationRouter:TriggerHitstop(HITSTOP_HEAVY_SECONDS)
+			end
+			spawnParryFlash(defenderId, isPerfect, false, true)
 			local pos = getEntityWorldPosition(defenderId)
 			if pos ~= nil then
 				spawnFloatingPopup(
@@ -1215,6 +1359,9 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 		for entityId in pairs(table.clone(_activeChargesByEntityId)) do
 			clearChargeVfx(entityId)
 		end
+		for entityId in pairs(table.clone(_hitFlashByEntityId)) do
+			clearEnemyHitFlash(entityId)
+		end
 	elseif eventType == "ScrollCast" then
 		local entityId = if typeof(payload["EntityId"]) == "string" then payload["EntityId"] :: string else nil
 		local casterPos = getEntityWorldPosition(entityId)
@@ -1226,6 +1373,7 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 		local victimId = if typeof(payload["VictimId"]) == "string" then payload["VictimId"] :: string else nil
 		if victimId ~= nil then
 			clearChargeVfx(victimId)
+			clearEnemyHitFlash(victimId)
 			disableWeaponTrailNow(victimId)
 			local pos = getEntityWorldPosition(victimId)
 			if pos ~= nil then
@@ -1353,6 +1501,20 @@ local function stepLocalVisuals(dt: number): ()
 	end
 end
 
+local function handleRunStateSync(rawSync: unknown): ()
+	if typeof(rawSync) ~= "table" then
+		return
+	end
+	local tbl = rawSync :: { [string]: unknown }
+	local hud = tbl["Hud"]
+	if typeof(hud) == "table" then
+		local entityId = (hud :: { [string]: unknown })["EntityId"]
+		if typeof(entityId) == "string" and entityId ~= "" then
+			_localEntityId = entityId
+		end
+	end
+end
+
 local VfxRouter = {}
 
 function VfxRouter:Start(): ()
@@ -1365,6 +1527,7 @@ function VfxRouter:Start(): ()
 
 	local gameRemotes = Remotes.GetGameRemotes()
 	_presentationConn = gameRemotes.PresentationEvent.OnClientEvent:Connect(handlePresentationEvent)
+	_stateSyncConn = gameRemotes.RunStateSync.OnClientEvent:Connect(handleRunStateSync)
 	_renderConn = RunService.RenderStepped:Connect(stepLocalVisuals)
 end
 
@@ -1378,6 +1541,10 @@ function VfxRouter:Stop(): ()
 		_presentationConn:Disconnect()
 		_presentationConn = nil
 	end
+	if _stateSyncConn ~= nil then
+		_stateSyncConn:Disconnect()
+		_stateSyncConn = nil
+	end
 	if _renderConn ~= nil then
 		_renderConn:Disconnect()
 		_renderConn = nil
@@ -1387,6 +1554,9 @@ function VfxRouter:Stop(): ()
 	end
 	for entityId in pairs(table.clone(_activeChargesByEntityId)) do
 		clearChargeVfx(entityId)
+	end
+	for entityId in pairs(table.clone(_hitFlashByEntityId)) do
+		clearEnemyHitFlash(entityId)
 	end
 	clearAllBeams()
 	table.clear(_trailTokensByKey)

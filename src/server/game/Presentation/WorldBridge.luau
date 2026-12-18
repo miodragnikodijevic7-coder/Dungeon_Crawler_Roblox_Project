@@ -15,6 +15,7 @@ local ServerScriptService = game:GetService("ServerScriptService")
 local Workspace = game:GetService("Workspace")
 
 local AssetRegistry = require(ReplicatedStorage.Shared.Assets.AssetRegistry)
+local CombatConstants = require(ReplicatedStorage.Shared.Config.CombatConstants)
 local ContentRegistry = require(ReplicatedStorage.Shared.Content.ContentRegistry)
 local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
 local CombatTypes = require(ReplicatedStorage.Shared.Types.CombatTypes)
@@ -73,9 +74,16 @@ type ChargePoseState = {
 }
 
 type DashImpulseState = {
-	Velocity: Vector3?,
-	Constraint: LinearVelocity?,
+	Kind: "Dash" | "Lunge",
+	DirectionXZ: Vector3,
+	Distance: number,
+	Duration: number,
+	StartedAt: number,
 	EndsAt: number,
+	CruiseEndRatio: number,
+	PeakSpeed: number,
+	WallInset: number,
+	Constraint: LinearVelocity?,
 }
 
 type MonsterImpulseState = {
@@ -156,8 +164,15 @@ local DUMMY_RESPAWN_SECONDS = 2.5
 local MONSTER_DEATH_LINGER_SECONDS = 0.45
 local FACING_HINT_TTL_SECONDS = 0.45
 local YAW_ALIGNED_DOT_THRESHOLD = 0.995
+local DASH_DISTANCE_STUDS = CombatConstants.Dash.Distance
+local DASH_DURATION_SECONDS = CombatConstants.Dash.DurationSeconds
+local DASH_ATTACK_CANCEL_RATIO = CombatConstants.Dash.AttackCancelRatio
+local DASH_CRUISE_END_RATIO = 0.60
+local LUNGE_CRUISE_END_RATIO = 0.35
+local DASH_WALL_INSET_STUDS = 1.75
+local LUNGE_WALL_INSET_STUDS = 1.50
 local DASH_CONSTRAINT_NAME = "DashLinearVelocity"
-local DASH_LINEAR_MAX_FORCE = 60000
+local DASH_LINEAR_MAX_FORCE = 65000
 local LIFT_CONSTRAINT_NAME = "MotionLiftAlignPosition"
 local LIFT_ALIGN_MAX_FORCE = 120000
 local ACTIVE_ARENA_NAME = "ActiveArena"
@@ -243,7 +258,14 @@ local function findHandPart(character: Model, side: "Right" | "Left"): (BasePart
 	return nil, false
 end
 
+local function isFiniteNumber(n: number): boolean
+	return n == n and math.abs(n) ~= math.huge
+end
+
 local function flattenXZ(vec: Vector3): Vector3
+	if not isFiniteNumber(vec.X) or not isFiniteNumber(vec.Z) then
+		return Vector3.new(0, 0, -1)
+	end
 	local flat = Vector3.new(vec.X, 0, vec.Z)
 	if flat.Magnitude > 1e-4 then
 		return flat.Unit
@@ -252,6 +274,9 @@ local function flattenXZ(vec: Vector3): Vector3
 end
 
 local function tryFlattenXZ(vec: Vector3): Vector3?
+	if not isFiniteNumber(vec.X) or not isFiniteNumber(vec.Z) then
+		return nil
+	end
 	local flat = Vector3.new(vec.X, 0, vec.Z)
 	if flat.Magnitude > 1e-4 then
 		return flat.Unit
@@ -261,8 +286,8 @@ end
 
 -- Immediately orients a player's HumanoidRootPart XZ yaw (and entity.CFrame) toward their intended
 -- 360° facing direction on attack/scroll start. Skips redundant server hrp.CFrame writes when already
--- aligned and preserves AssemblyLinearVelocity so moving players never rubber-band or lose momentum.
-local function snapPlayerFacingXZ(entityId: string, overrideDir: Vector3?): ()
+-- aligned and preserves linear velocity while zeroing angular velocity so walls/enemies never induce spin.
+local function snapPlayerFacingXZ(entityId: string, overrideDir: Vector3?, skipHrpWrite: boolean?): ()
 	local binding = _playerBindingsByEntityId[entityId]
 	local entity = EntityManager:GetEntity(entityId)
 	if binding == nil or entity == nil then
@@ -290,16 +315,65 @@ local function snapPlayerFacingXZ(entityId: string, overrideDir: Vector3?): ()
 
 	local pos = hrp.Position
 	local snappedCF = CFrame.lookAt(pos, pos + dirXZ, Vector3.yAxis)
-	local currentLook = flattenXZ(hrp.CFrame.LookVector)
-	if currentLook:Dot(dirXZ) < YAW_ALIGNED_DOT_THRESHOLD then
-		local prevVel = hrp.AssemblyLinearVelocity
-		hrp.CFrame = snappedCF
-		hrp.AssemblyLinearVelocity = prevVel
+	if skipHrpWrite ~= true then
+		local currentLook = flattenXZ(hrp.CFrame.LookVector)
+		if currentLook:Dot(dirXZ) < YAW_ALIGNED_DOT_THRESHOLD then
+			local prevVel = hrp.AssemblyLinearVelocity
+			hrp.CFrame = snappedCF
+			hrp.AssemblyLinearVelocity = prevVel
+		end
+		hrp.AssemblyAngularVelocity = Vector3.zero
 	end
 	entity.CFrame = snappedCF
 end
 
-local function clearDashMotion(entityId: string, hrpOverride: BasePart?): ()
+local function computeEasedMotionSpeed(motion: DashImpulseState, now: number): number
+	local progress = math.clamp((now - motion.StartedAt) / math.max(0.01, motion.Duration), 0, 1)
+	if progress >= 1 then
+		return 0
+	end
+	local cruise = motion.CruiseEndRatio
+	if progress <= cruise then
+		return motion.PeakSpeed
+	end
+	local decelT = math.clamp((progress - cruise) / math.max(0.01, 1 - cruise), 0, 1)
+	return motion.PeakSpeed * (1 - decelT)
+end
+
+local function buildWallRaycastParams(character: Model?): RaycastParams
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.RespectCanCollide = true
+	local exclude: { Instance } = {}
+	if character ~= nil then
+		table.insert(exclude, character)
+	end
+	local enc = Workspace:FindFirstChild(ENCOUNTER_FOLDER_NAME)
+	if enc ~= nil then
+		table.insert(exclude, enc)
+	end
+	local projFolder = Workspace:FindFirstChild("CombatProjectiles")
+	if projFolder ~= nil then
+		table.insert(exclude, projFolder)
+	end
+	local vfxFolder = Workspace:FindFirstChild("CombatVfx")
+	if vfxFolder ~= nil then
+		table.insert(exclude, vfxFolder)
+	end
+	local activeArena = Workspace:FindFirstChild(ACTIVE_ARENA_NAME)
+	if activeArena ~= nil then
+		for _, ignoreName in ipairs({ "Backdrop", "Markers", "Interactables", "ExitPortalVisual" }) do
+			local sub = activeArena:FindFirstChild(ignoreName)
+			if sub ~= nil then
+				table.insert(exclude, sub)
+			end
+		end
+	end
+	rayParams.FilterDescendantsInstances = exclude
+	return rayParams
+end
+
+local function clearDashMotion(entityId: string, hrpOverride: BasePart?, stopVelocity: boolean?): ()
 	local activeDash = _dashImpulseByEntityId[entityId]
 	if activeDash ~= nil then
 		if activeDash.Constraint ~= nil and activeDash.Constraint.Parent ~= nil then
@@ -320,7 +394,86 @@ local function clearDashMotion(entityId: string, hrpOverride: BasePart?): ()
 		if existing ~= nil then
 			existing:Destroy()
 		end
+		if stopVelocity == true and not hrp.Anchored then
+			local curVel = hrp.AssemblyLinearVelocity
+			hrp.AssemblyLinearVelocity = Vector3.new(0, curVel.Y, 0)
+			hrp.AssemblyAngularVelocity = Vector3.zero
+		end
 	end
+end
+
+local function startBoundedLinearMotion(
+	entityId: string,
+	hrp: BasePart,
+	character: Model?,
+	rawDirXZ: Vector3,
+	distance: number,
+	duration: number,
+	kind: "Dash" | "Lunge"
+): boolean
+	if hrp.Anchored then
+		return false
+	end
+
+	local dirXZ = tryFlattenXZ(rawDirXZ)
+	if dirXZ == nil or distance <= 0.05 or duration <= 0.01 then
+		clearDashMotion(entityId, hrp, true)
+		return false
+	end
+
+	-- Clean replacement: never stack overlapping Dash/Lunge movers.
+	clearDashMotion(entityId, hrp, false)
+
+	local wallInset = if kind == "Dash" then DASH_WALL_INSET_STUDS else LUNGE_WALL_INSET_STUDS
+	local rayParams = buildWallRaycastParams(character)
+	local wallHit = Workspace:Raycast(hrp.Position, dirXZ * (distance + wallInset), rayParams)
+	local safeDistance = distance
+	if wallHit ~= nil then
+		safeDistance = math.max(0, (wallHit.Position - hrp.Position).Magnitude - wallInset)
+	end
+	if safeDistance <= 0.15 then
+		clearDashMotion(entityId, hrp, true)
+		return false
+	end
+
+	local cruiseEndRatio = if kind == "Dash" then DASH_CRUISE_END_RATIO else LUNGE_CRUISE_END_RATIO
+	local areaFactor = 0.5 * (1 + cruiseEndRatio)
+	local peakSpeed = safeDistance / (duration * areaFactor)
+	if kind == "Dash" then
+		peakSpeed = math.clamp(peakSpeed, 28, 92)
+	else
+		peakSpeed = math.clamp(peakSpeed, 14, 52)
+	end
+
+	local rootAttachment = ensureAttachment(hrp, "VfxCenter", CFrame.identity)
+	local lv = Instance.new("LinearVelocity")
+	lv.Name = DASH_CONSTRAINT_NAME
+	lv.Attachment0 = rootAttachment
+	lv.RelativeTo = Enum.ActuatorRelativeTo.World
+	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+	lv.PrimaryTangentAxis = Vector3.xAxis
+	lv.SecondaryTangentAxis = Vector3.zAxis
+	lv.PlaneVelocity = Vector2.new(dirXZ.X * peakSpeed, dirXZ.Z * peakSpeed)
+	lv.ForceLimitMode = Enum.ForceLimitMode.Magnitude
+	lv.MaxForce = DASH_LINEAR_MAX_FORCE
+	lv.Parent = hrp
+
+	hrp.AssemblyAngularVelocity = Vector3.zero
+
+	local now = os.clock()
+	_dashImpulseByEntityId[entityId] = {
+		Kind = kind,
+		DirectionXZ = dirXZ,
+		Distance = safeDistance,
+		Duration = duration,
+		StartedAt = now,
+		EndsAt = now + duration,
+		CruiseEndRatio = cruiseEndRatio,
+		PeakSpeed = peakSpeed,
+		WallInset = wallInset,
+		Constraint = lv,
+	}
+	return true
 end
 
 local function recordCombatIntentFacingHint(player: Player, rawIntent: unknown, rawPayload: unknown): ()
@@ -1380,7 +1533,23 @@ local function buildLiveMotionAdapter(): MotionService.LiveMotionAdapter
 				if hrp.Anchored then
 					return false
 				end
-				clearDashMotion(entity.Id, hrp)
+				if math.abs(velocityVector.Y) < 0.5 then
+					local flatDir = tryFlattenXZ(velocityVector)
+					if flatDir ~= nil then
+						local distance = Vector3.new(velocityVector.X, 0, velocityVector.Z).Magnitude * math.max(0.05, durationSeconds)
+						return startBoundedLinearMotion(
+							entity.Id,
+							hrp,
+							binding.Character,
+							flatDir,
+							distance,
+							math.clamp(durationSeconds, 0.08, 0.30),
+							"Lunge"
+						)
+					end
+				end
+
+				clearDashMotion(entity.Id, hrp, false)
 				if durationSeconds <= 0.05 then
 					hrp.AssemblyLinearVelocity = velocityVector
 					return true
@@ -1393,22 +1562,22 @@ local function buildLiveMotionAdapter(): MotionService.LiveMotionAdapter
 				lv.RelativeTo = Enum.ActuatorRelativeTo.World
 				lv.ForceLimitMode = Enum.ForceLimitMode.Magnitude
 				lv.MaxForce = DASH_LINEAR_MAX_FORCE
-
-				if math.abs(velocityVector.Y) < 0.5 then
-					lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
-					lv.PrimaryTangentAxis = Vector3.xAxis
-					lv.SecondaryTangentAxis = Vector3.zAxis
-					lv.PlaneVelocity = Vector2.new(velocityVector.X, velocityVector.Z)
-				else
-					lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
-					lv.VectorVelocity = velocityVector
-				end
+				lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+				lv.VectorVelocity = velocityVector
 				lv.Parent = hrp
 
+				local now = os.clock()
 				_dashImpulseByEntityId[entity.Id] = {
-					Velocity = nil,
+					Kind = "Lunge",
+					DirectionXZ = flattenXZ(velocityVector),
+					Distance = velocityVector.Magnitude * durationSeconds,
+					Duration = durationSeconds,
+					StartedAt = now,
+					EndsAt = now + durationSeconds,
+					CruiseEndRatio = 1.0,
+					PeakSpeed = velocityVector.Magnitude,
+					WallInset = LUNGE_WALL_INSET_STUDS,
 					Constraint = lv,
-					EndsAt = os.clock() + durationSeconds,
 				}
 				return true
 			end
@@ -1427,6 +1596,38 @@ local function buildLiveMotionAdapter(): MotionService.LiveMotionAdapter
 			end
 
 			entity.CFrame = entity.CFrame + velocityVector * durationSeconds
+			return true
+		end,
+
+		StartLunge = function(
+			_self: MotionService.LiveMotionAdapter,
+			entity: CombatTypes.Entity,
+			directionXZ: Vector3,
+			distance: number,
+			durationSeconds: number
+		): boolean
+			local binding = _playerBindingsByEntityId[entity.Id]
+			if binding ~= nil and binding.RootPart ~= nil and binding.RootPart.Parent ~= nil then
+				-- Live player M1 lunges are client-owned (via PresentationEvent StepImpulse/StepDuration)
+				-- to prevent server-side HumanoidRootPart rollback/rubberbanding.
+				return true
+			end
+			local visual = _monsterVisualsById[entity.Id]
+			if visual ~= nil and visual.Model.Parent ~= nil and visual.PrimaryPart.Parent ~= nil then
+				local safeDur = math.max(0.05, durationSeconds)
+				local dir = flattenXZ(directionXZ)
+				local vel = dir * (distance / safeDur)
+				if visual.PrimaryPart.Anchored then
+					_monsterImpulseByEntityId[entity.Id] = {
+						Velocity = vel,
+						EndsAt = os.clock() + safeDur,
+					}
+				else
+					visual.PrimaryPart.AssemblyLinearVelocity = vel
+				end
+				return true
+			end
+			entity.CFrame = entity.CFrame + flattenXZ(directionXZ) * math.max(0, distance)
 			return true
 		end,
 
@@ -1656,6 +1857,9 @@ local function bindPlayerCharacter(binding: PlayerRigBinding, character: Model):
 		weaponGripL = ensureAttachment(leftHand, "WeaponGrip_L", gripOffsetL)
 	end
 
+	-- Disable Roblox's sluggish AutoRotate so instant 8-way/360° facing snaps have zero interpolation.
+	humanoid.AutoRotate = false
+
 	character:SetAttribute("EntityId", entity.Id)
 	entity.CFrame = hrp.CFrame
 
@@ -1710,9 +1914,9 @@ local function applyDashPhysics(entityId: string, payload: PresentationBus.Prese
 	local hrp = binding.RootPart
 	local isBlink = payload["IsBlink"] == true or payload["DashMode"] == "PhaseBlink"
 	local rawDistance = payload["Distance"]
-	local distance = if typeof(rawDistance) == "number" then math.max(0, rawDistance) else 14
+	local distance = if typeof(rawDistance) == "number" then math.max(0, rawDistance) else DASH_DISTANCE_STUDS
 	local rawIFrames = payload["IFrameSeconds"]
-	local iframeSeconds = if typeof(rawIFrames) == "number" then math.max(0.10, rawIFrames) else 0.22
+	local iframeSeconds = if typeof(rawIFrames) == "number" then math.max(0.10, rawIFrames) else DASH_DURATION_SECONDS
 
 	-- DefenseService:TryDash displaced entity.CFrame along finalDir * distance; fall back to cached
 	-- ModifyDash direction -> fresh CombatIntent facing hint -> HRP LookVector.
@@ -1734,56 +1938,27 @@ local function applyDashPhysics(entityId: string, payload: PresentationBus.Prese
 		end
 	end
 
-	clearDashMotion(entityId, hrp)
+	clearDashMotion(entityId, hrp, true)
 
 	if isBlink then
 		-- Instant safe raycasted blink displacement (no BodyVelocity, never clips into solid walls).
-		local rayParams = RaycastParams.new()
-		rayParams.FilterType = Enum.RaycastFilterType.Exclude
-		local exclude: { Instance } = { binding.Character }
-		local projFolder = Workspace:FindFirstChild("CombatProjectiles")
-		if projFolder ~= nil then
-			table.insert(exclude, projFolder)
-		end
-		rayParams.FilterDescendantsInstances = exclude
-		rayParams.RespectCanCollide = true
-
+		local rayParams = buildWallRaycastParams(binding.Character)
 		local targetPos = hrp.Position + dashDir * distance
 		local wallHit = Workspace:Raycast(hrp.Position, dashDir * distance, rayParams)
 		if wallHit ~= nil then
-			local safeDist = math.max(0, (wallHit.Position - hrp.Position).Magnitude - 1.75)
+			local safeDist = math.max(0, (wallHit.Position - hrp.Position).Magnitude - DASH_WALL_INSET_STUDS)
 			targetPos = hrp.Position + dashDir * safeDist
 		end
 
 		local targetCF = CFrame.lookAt(targetPos, targetPos + dashDir, Vector3.yAxis)
 		binding.Character:PivotTo(targetCF)
 		hrp.AssemblyLinearVelocity = Vector3.new(0, math.min(hrp.AssemblyLinearVelocity.Y, 0), 0)
+		hrp.AssemblyAngularVelocity = Vector3.zero
 		entity.CFrame = hrp.CFrame
 	else
-		-- World-space XZ-plane LinearVelocity replicates natively to the client network owner so
-		-- dashing while moving in WASD achieves full distance & duration without Humanoid friction
-		-- or server hrp.CFrame writes cutting momentum (Y gravity remains completely unconstrained).
-		local duration = math.clamp(iframeSeconds, 0.16, 0.30)
-		local dashSpeed = math.clamp(distance / duration, 48, 96)
-		local rootAttachment = ensureAttachment(hrp, "VfxCenter", CFrame.identity)
-
-		local lv = Instance.new("LinearVelocity")
-		lv.Name = DASH_CONSTRAINT_NAME
-		lv.Attachment0 = rootAttachment
-		lv.RelativeTo = Enum.ActuatorRelativeTo.World
-		lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
-		lv.PrimaryTangentAxis = Vector3.xAxis
-		lv.SecondaryTangentAxis = Vector3.zAxis
-		lv.PlaneVelocity = Vector2.new(dashDir.X * dashSpeed, dashDir.Z * dashSpeed)
-		lv.ForceLimitMode = Enum.ForceLimitMode.Magnitude
-		lv.MaxForce = DASH_LINEAR_MAX_FORCE
-		lv.Parent = hrp
-
-		_dashImpulseByEntityId[entityId] = {
-			Velocity = nil,
-			Constraint = lv,
-			EndsAt = os.clock() + duration,
-		}
+		-- Tight, bounded, ease-out XZ-plane LinearVelocity motion with clean stop (zero post-dash slide).
+		local duration = math.clamp(iframeSeconds, 0.16, 0.28)
+		startBoundedLinearMotion(entityId, hrp, binding.Character, dashDir, distance, duration, "Dash")
 		entity.CFrame = hrp.CFrame
 	end
 end
@@ -1794,15 +1969,9 @@ local function applyLungePhysics(entityId: string, displacement: Vector3): ()
 		return
 	end
 	local hrp = binding.RootPart
-	clearDashMotion(entityId, hrp)
 	local dir = flattenXZ(displacement)
-	local speed = math.clamp(displacement.Magnitude * 6.5, 36, 72)
-	hrp.AssemblyLinearVelocity = Vector3.new(dir.X * speed, math.max(hrp.AssemblyLinearVelocity.Y, 2), dir.Z * speed)
-	_dashImpulseByEntityId[entityId] = {
-		Velocity = Vector3.new(dir.X * speed, 0, dir.Z * speed),
-		Constraint = nil,
-		EndsAt = os.clock() + 0.12,
-	}
+	local distance = math.clamp(displacement.Magnitude, 0.5, 6.0)
+	startBoundedLinearMotion(entityId, hrp, binding.Character, dir, distance, 0.13, "Lunge")
 end
 
 local function applyKnockback(sourceId: string?, targetId: string?, isPoiseBreak: boolean): ()
@@ -1857,7 +2026,10 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 	elseif eventType == "M2ChargeStart" then
 		local entityId = payload["EntityId"]
 		if typeof(entityId) == "string" then
-			snapPlayerFacingXZ(entityId, nil)
+			local explicitFacing = if typeof(payload["FacingDirection"]) == "Vector3"
+				then payload["FacingDirection"] :: Vector3
+				else nil
+			snapPlayerFacingXZ(entityId, explicitFacing)
 			_swingByEntityId[entityId] = nil
 			local maxCharge = if typeof(payload["MaxChargeSeconds"]) == "number" then payload["MaxChargeSeconds"] :: number else 0.85
 			local weaponId = if typeof(payload["WeaponId"]) == "string" then payload["WeaponId"] :: string else ""
@@ -1877,7 +2049,13 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 	elseif eventType == "WeaponM1" or eventType == "WeaponCritical" or eventType == "WeaponM2" then
 		local entityId = payload["EntityId"]
 		if typeof(entityId) == "string" then
-			snapPlayerFacingXZ(entityId, nil)
+			local explicitFacing = if typeof(payload["FacingDirection"]) == "Vector3"
+				then payload["FacingDirection"] :: Vector3
+				else nil
+			-- Never overwrite a live player's client-owned HumanoidRootPart.CFrame during M1/Critical
+			-- to eliminate backward position rollback while still aligning server entity.CFrame for hitboxes.
+			local skipServerHrpSnap = eventType == "WeaponM1" or eventType == "WeaponCritical"
+			snapPlayerFacingXZ(entityId, explicitFacing, skipServerHrpSnap)
 			if eventType == "WeaponM2" then
 				_chargePoseByEntityId[entityId] = nil
 			end
@@ -1904,7 +2082,11 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 			}
 
 			local lunge = payload["LungeDisplacement"]
-			if typeof(lunge) == "Vector3" and (lunge :: Vector3).Magnitude > 0.1 then
+			if
+				typeof(lunge) == "Vector3"
+				and (lunge :: Vector3).Magnitude > 0.1
+				and _playerBindingsByEntityId[entityId] == nil
+			then
 				applyLungePhysics(entityId, lunge :: Vector3)
 			end
 
@@ -2031,6 +2213,15 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 			snapPlayerFacingXZ(entityId, fallbackDir)
 			markEntityHudDirty(entityId)
 		end
+	elseif eventType == "DashEnd" then
+		local entityId = payload["EntityId"]
+		if typeof(entityId) == "string" then
+			local active = _dashImpulseByEntityId[entityId]
+			if active ~= nil and active.Kind == "Dash" then
+				clearDashMotion(entityId, nil, true)
+			end
+			markEntityHudDirty(entityId)
+		end
 	elseif
 		eventType == "ShieldGranted"
 		or eventType == "ShieldBreak"
@@ -2040,7 +2231,6 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 		or eventType == "RuneEquipped"
 		or eventType == "ParrySuccess"
 		or eventType == "ParryFail"
-		or eventType == "DashEnd"
 	then
 		local entityId = payload["EntityId"] or payload["TargetId"] or payload["DefenderId"]
 		if typeof(entityId) == "string" then
@@ -2053,6 +2243,10 @@ local WorldBridge = {}
 
 function WorldBridge:SetProceduralWeaponSwingEnabled(enabled: boolean): ()
 	_proceduralWeaponSwingEnabled = enabled
+end
+
+function WorldBridge:GetDashCancelRatio(): number
+	return DASH_ATTACK_CANCEL_RATIO
 end
 
 function WorldBridge:SetEnemySpawnProvider(provider: EnemySpawnProvider?): ()
@@ -2133,6 +2327,54 @@ function WorldBridge:PlaceActiveMonstersOnArena(): ()
 	end
 end
 
+-- Exposes ground height raycast matching MotionService / LiveMotionAdapter floor detection.
+function WorldBridge:ResolveGroundY(samplePos: Vector3, fallbackY: number): number
+	return resolveSafeFloorHeight(samplePos, fallbackY)
+end
+
+-- Smoothly moves anchored monster models across the XZ floor while preserving MotionService lift/impulse
+-- and hit-recoil springs without fighting WorldBridge:Tick.
+function WorldBridge:SetMonsterKinematicCFrame(
+	entityId: string,
+	targetCFrame: CFrame,
+	raycastGround: boolean?
+): (boolean, CFrame?)
+	local entity = EntityManager:GetEntity(entityId)
+	if entity == nil or entity.CombatState == "Dead" or entity.HP <= 0 then
+		return false, nil
+	end
+
+	local visual = _monsterVisualsById[entityId]
+	if visual == nil or visual.Model.Parent == nil or visual.PrimaryPart.Parent == nil then
+		if _initialized then
+			visual = ensureMonsterMirrored(entity)
+		end
+	end
+	if visual == nil or visual.Model.Parent == nil or visual.PrimaryPart.Parent == nil then
+		entity.CFrame = targetCFrame
+		return true, targetCFrame
+	end
+
+	local activeLift = _liveLiftByEntityId[entityId]
+	local placedCF: CFrame
+	if activeLift ~= nil and not activeLift.IsPlayer then
+		-- Preserve active vertical Lift height; update horizontal XZ and facing only.
+		local targetPos = targetCFrame.Position
+		placedCF = CFrame.new(targetPos.X, visual.BaseCFrame.Position.Y, targetPos.Z) * targetCFrame.Rotation
+	elseif raycastGround ~= false then
+		local offsetY = computeModelBottomOffset(visual.Model, visual.PrimaryPart)
+		local floorY = resolveSafeFloorHeight(targetCFrame.Position, targetCFrame.Position.Y - offsetY)
+		placedCF = CFrame.new(targetCFrame.Position.X, floorY + offsetY, targetCFrame.Position.Z) * targetCFrame.Rotation
+	else
+		placedCF = targetCFrame
+	end
+
+	visual.BaseCFrame = placedCF
+	entity.CFrame = placedCF
+	visual.Model:PivotTo(placedCF + visual.RecoilOffset)
+	return true, placedCF
+end
+
 function WorldBridge:Init(): ()
 	if _initialized then
 		return
@@ -2170,7 +2412,7 @@ function WorldBridge:AttachPlayer(player: Player, entity: CombatTypes.Entity): (
 
 	local busHandles: { CombatTypes.DisconnectHandle } = {
 		entity.Bus.ModifyM1:Subscribe(function(_ctx: CombatTypes.ActionContext)
-			snapPlayerFacingXZ(entity.Id, nil)
+			snapPlayerFacingXZ(entity.Id, nil, true)
 		end, 1),
 		entity.Bus.ModifyM2:Subscribe(function(_ctx: CombatTypes.ActionContext)
 			snapPlayerFacingXZ(entity.Id, nil)
@@ -2291,16 +2533,28 @@ function WorldBridge:Tick(dt: number): ()
 		local hrp = binding.RootPart
 		local humanoid = binding.Humanoid
 		if hrp ~= nil and hrp.Parent ~= nil then
-			-- Maintain brief Knife lunge velocity or expire XZ Dash LinearVelocity cleanly at EndsAt.
+			-- Step eased, wall-and-arena-clamped Dash/Lunge LinearVelocity with clean momentum stop.
 			local dashImpulse = _dashImpulseByEntityId[entity.Id]
 			if dashImpulse ~= nil then
-				if now < dashImpulse.EndsAt then
-					if dashImpulse.Constraint == nil and dashImpulse.Velocity ~= nil then
-						local vel = dashImpulse.Velocity
-						hrp.AssemblyLinearVelocity = Vector3.new(vel.X, hrp.AssemblyLinearVelocity.Y, vel.Z)
+				if now < dashImpulse.EndsAt and dashImpulse.Constraint ~= nil and dashImpulse.Constraint.Parent ~= nil then
+					local speed = computeEasedMotionSpeed(dashImpulse, now)
+					local lookAhead = math.max(dashImpulse.WallInset + 0.75, speed * math.max(dt, 0.02))
+					local rayParams = buildWallRaycastParams(binding.Character)
+					local wallHit = Workspace:Raycast(hrp.Position, dashImpulse.DirectionXZ * lookAhead, rayParams)
+					local nextPos = hrp.Position + dashImpulse.DirectionXZ * math.max(dt, 0.016) * speed
+					local clampedPos = clampPositionToActiveArena(nextPos)
+					local hitArenaEdge = (Vector3.new(clampedPos.X - nextPos.X, 0, clampedPos.Z - nextPos.Z)).Magnitude > 0.25
+
+					if wallHit ~= nil or hitArenaEdge or speed <= 0.1 then
+						clearDashMotion(entity.Id, hrp, true)
+					elseif dashImpulse.Constraint.VelocityConstraintMode == Enum.VelocityConstraintMode.Plane then
+						dashImpulse.Constraint.PlaneVelocity = Vector2.new(
+							dashImpulse.DirectionXZ.X * speed,
+							dashImpulse.DirectionXZ.Z * speed
+						)
 					end
 				else
-					clearDashMotion(entity.Id, hrp)
+					clearDashMotion(entity.Id, hrp, true)
 				end
 			end
 

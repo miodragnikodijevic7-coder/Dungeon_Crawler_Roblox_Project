@@ -10,6 +10,7 @@
 --   - F8: Toggle DebugPresentation output logging (OFF by default).
 --   - F9 (Studio only, bound inside CameraController): Swap SteepIso25D <-> Side25D camera presets live.
 
+local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -29,6 +30,8 @@ local ExtractionUi = require(script.Presentation.ExtractionUi)
 local MapUi = require(script.Presentation.MapUi)
 local SfxRouter = require(script.Presentation.SfxRouter)
 local ShadowController = require(script.Presentation.ShadowController)
+local TelegraphRouter = require(script.Presentation.TelegraphRouter)
+local UiModalState = require(script.Presentation.UiModalState)
 local VfxRouter = require(script.Presentation.VfxRouter)
 
 ContentRegistry:Init()
@@ -36,6 +39,7 @@ ContentRegistry:Init()
 AnimationRouter:Start()
 VfxRouter:Start()
 SfxRouter:Start()
+TelegraphRouter:Start()
 AtmosphereRouter:Start()
 CameraController:Start()
 ShadowController:Start()
@@ -50,6 +54,24 @@ MapUi:Start()
 InputController:Start()
 
 local gameRemotes = Remotes.GetGameRemotes()
+
+-- Sync Lobby UI modal state in combined dev mode and guarantee unblock when ArenaLoaded fires.
+local localPlayer = Players.LocalPlayer
+if localPlayer ~= nil then
+	UiModalState:SetModalOpen("Lobby", localPlayer:GetAttribute("LobbyUiOpen") == true)
+	localPlayer:GetAttributeChangedSignal("LobbyUiOpen"):Connect(function()
+		UiModalState:SetModalOpen("Lobby", localPlayer:GetAttribute("LobbyUiOpen") == true)
+	end)
+end
+
+gameRemotes.PresentationEvent.OnClientEvent:Connect(function(eventType: unknown)
+	if eventType == "ArenaLoaded" then
+		if localPlayer ~= nil then
+			localPlayer:SetAttribute("LobbyUiOpen", false)
+		end
+		UiModalState:SetModalOpen("Lobby", false)
+	end
+end)
 
 -- Runtime & Studio keybinds (DebugPresentation OFF by default for clean Output).
 UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessedEvent: boolean)

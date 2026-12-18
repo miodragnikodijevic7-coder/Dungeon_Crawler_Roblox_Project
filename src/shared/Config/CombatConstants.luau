@@ -33,7 +33,9 @@ local CombatConstants = table.freeze({
 	Dash = table.freeze({
 		CooldownSeconds = 1.2,
 		IFrameSeconds = 0.22,
-		Distance = 14,
+		Distance = 10.8, -- ~23% tighter than 14 studs for controlled, non-volatile dashes
+		DurationSeconds = 0.22,
+		AttackCancelRatio = 0.50, -- Final 50% of dash can cancel cleanly into attacks/scrolls
 	}),
 
 	ActPacing = table.freeze({

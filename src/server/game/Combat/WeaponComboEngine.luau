@@ -77,10 +77,34 @@ type ChargeState = {
 
 local DEFAULT_CHARGE_COLOR_START = Color3.fromRGB(190, 220, 255)
 local DEFAULT_CHARGE_COLOR_MAX = Color3.fromRGB(255, 204, 86)
-local DEFAULT_STEP_DURATION = 0.12
-local DEFAULT_MELEE_M1_IMPULSE = 14.0
-local DEFAULT_MELEE_CRIT_IMPULSE = 20.0
+local DEFAULT_STEP_DURATION = 0.13
+local DEFAULT_MELEE_M1_IMPULSE = 20.0
+local DEFAULT_MELEE_CRIT_IMPULSE = 28.0
 local EPSILON = 1e-6
+
+local function tryFlattenXZ(vec: Vector3?): Vector3?
+	if vec == nil then
+		return nil
+	end
+	if vec.X ~= vec.X or vec.Z ~= vec.Z or math.abs(vec.X) == math.huge or math.abs(vec.Z) == math.huge then
+		return nil
+	end
+	local flat = Vector3.new(vec.X, 0, vec.Z)
+	if flat.Magnitude > 1e-4 then
+		return flat.Unit
+	end
+	return nil
+end
+
+local function applyEntityFacingXZ(entity: CombatTypes.Entity, dirXZ: Vector3?): Vector3?
+	local normalized = tryFlattenXZ(dirXZ)
+	if normalized == nil then
+		return nil
+	end
+	local pos = entity.CFrame.Position
+	entity.CFrame = CFrame.lookAt(pos, pos + normalized, Vector3.yAxis)
+	return normalized
+end
 
 local _weaponHandlesByEntityId: { [string]: { CombatTypes.DisconnectHandle } } = {}
 local _equippedWeaponIdByEntityId: { [string]: string } = {}
@@ -448,10 +472,11 @@ function WeaponComboEngine:ExecuteM1(
 	entity: CombatTypes.Entity,
 	origin: CFrame?,
 	now: number?,
-	targetPosition: Vector3?
+	targetPosition: Vector3?,
+	facingDirectionXZ: Vector3?
 ): M1Result
 	local currentTime = getNow(now)
-	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime)
+	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime, "M1")
 	if not canAct then
 		return {
 			Success = false,
@@ -634,6 +659,11 @@ function WeaponComboEngine:ExecuteM1(
 		entity.ComboStep = nextCombo
 	end
 
+	if entity.CombatState == "Dashing" then
+		DefenseService:CancelDash(entity, "DashAttackCancel", currentTime)
+	end
+
+	local snappedFacingXZ = applyEntityFacingXZ(entity, facingDirectionXZ)
 	entity.CombatState = "Attacking"
 
 	local activeHand: CombatTypes.ActiveHand = stepDef.ActiveHand or "Right"
@@ -656,6 +686,7 @@ function WeaponComboEngine:ExecuteM1(
 		RequiredComboSteps = finalRequiredSteps,
 		IsCritical = isCritical,
 		ActiveHand = activeHand,
+		FacingDirection = snappedFacingXZ,
 		StepImpulse = appliedImpulse,
 		StepDuration = if appliedImpulse ~= nil then stepDuration else nil,
 		AttackSpeed = attackSpeed,
@@ -668,8 +699,12 @@ function WeaponComboEngine:ExecuteM1(
 		SfxKey = ctx.Presentation.SfxKey,
 	})
 
-	if appliedImpulse ~= nil and appliedImpulse > 0 then
-		MotionService:StepLunge(entity, nil, appliedImpulse, stepDuration)
+	-- Live player M1/Critical lunges execute client-side from the presentation payload
+	-- (StepImpulse, StepDuration, FacingDirection) to eliminate server-vs-client rollback.
+	-- Keep server-side StepLunge active for headless test entities and monsters/NPCs.
+	local isLivePlayer = isLiveMode and entity.Kind == "Player"
+	if appliedImpulse ~= nil and appliedImpulse > 0 and not isLivePlayer then
+		MotionService:StepLunge(entity, snappedFacingXZ, appliedImpulse, stepDuration)
 	end
 
 	local attackPower = math.max(0, entity.Stats:Get("AttackPower", currentTime))
@@ -878,7 +913,8 @@ local function executeM2Internal(
 	targetPosition: Vector3?,
 	chargeRatio: number?,
 	tierIndex: number?,
-	releaseAnimKey: string?
+	releaseAnimKey: string?,
+	facingDirectionXZ: Vector3?
 ): M2Result
 	local currentTime = getNow(now)
 	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime, "M2")
@@ -954,6 +990,12 @@ local function executeM2Internal(
 	if ctx.ManaCost > 0 and not ManaService:SpendMana(entity, ctx.ManaCost) then
 		return emptyM2Result("InsufficientMana", ctx, timing)
 	end
+
+	if entity.CombatState == "Dashing" then
+		DefenseService:CancelDash(entity, "DashAttackCancel", currentTime)
+	end
+
+	local snappedFacingXZ = applyEntityFacingXZ(entity, facingDirectionXZ)
 
 	local cdr = math.clamp(entity.CooldownReduction, 0, 0.80)
 	local effectiveCooldown = math.max(0, ctx.Cooldown * (1 - cdr))
@@ -1184,6 +1226,7 @@ local function executeM2Internal(
 		RecoverySeconds = timing.RecoverySeconds,
 		TotalSeconds = ctx.WindupSeconds + timing.ActiveSeconds + timing.RecoverySeconds,
 		ActiveHand = activeHand,
+		FacingDirection = snappedFacingXZ,
 		ChargeRatio = clampedRatio,
 		TierIndex = tierIndex,
 		AnimKey = ctx.Presentation.AnimKey,
@@ -1212,12 +1255,13 @@ function WeaponComboEngine:ExecuteM2(
 	origin: CFrame?,
 	now: number?,
 	api: CombatTypes.CombatAPI?,
-	targetPosition: Vector3?
+	targetPosition: Vector3?,
+	facingDirectionXZ: Vector3?
 ): M2Result
 	if _chargeByEntityId[entity.Id] ~= nil then
 		cancelChargeInternal(entity.Id, "ReplacedByInstantM2", now)
 	end
-	return executeM2Internal(entity, origin, now, api, targetPosition, nil, nil, nil)
+	return executeM2Internal(entity, origin, now, api, targetPosition, nil, nil, nil, facingDirectionXZ)
 end
 
 function WeaponComboEngine:StartM2Charge(
@@ -1225,7 +1269,8 @@ function WeaponComboEngine:StartM2Charge(
 	origin: CFrame?,
 	now: number?,
 	api: CombatTypes.CombatAPI?,
-	targetPosition: Vector3?
+	targetPosition: Vector3?,
+	facingDirectionXZ: Vector3?
 ): M2Result
 	local currentTime = getNow(now)
 	local weapon = WeaponComboEngine:GetWeaponDef(entity.Equipped.WeaponId)
@@ -1235,14 +1280,14 @@ function WeaponComboEngine:StartM2Charge(
 
 	local chargeCfg = weapon.ChargeM2
 	if chargeCfg == nil or chargeCfg.MaxChargeSeconds <= 0 then
-		return WeaponComboEngine:ExecuteM2(entity, origin, currentTime, api, targetPosition)
+		return WeaponComboEngine:ExecuteM2(entity, origin, currentTime, api, targetPosition, facingDirectionXZ)
 	end
 
 	if reconcileChargeState(entity, currentTime) ~= nil then
 		return emptyM2Result("AlreadyCharging", nil, nil)
 	end
 
-	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime, "M2")
+	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime, "M2Start")
 	if not canAct then
 		return emptyM2Result(blockReason, nil, nil)
 	end
@@ -1259,6 +1304,11 @@ function WeaponComboEngine:StartM2Charge(
 	if weapon.M2ManaCost > 0 and entity.Mana + EPSILON < weapon.M2ManaCost then
 		return emptyM2Result("InsufficientMana", nil, nil)
 	end
+
+	if entity.CombatState == "Dashing" then
+		DefenseService:CancelDash(entity, "DashAttackCancel", currentTime)
+	end
+	local snappedFacingXZ = applyEntityFacingXZ(entity, facingDirectionXZ)
 
 	local tiers = normalizeTiers(chargeCfg.Tiers)
 	local colorStart = chargeCfg.ChargeColorStart or DEFAULT_CHARGE_COLOR_START
@@ -1300,6 +1350,7 @@ function WeaponComboEngine:StartM2Charge(
 		MinChargeSeconds = math.max(0, chargeCfg.MinChargeSeconds or 0),
 		Tiers = table.clone(tiers),
 		MoveSpeedMultiplier = moveSpeedMult,
+		FacingDirection = snappedFacingXZ,
 		ChargeColorStart = colorStart,
 		ChargeColorMax = colorMax,
 		ChargeVfxStyle = chargeCfg.ChargeVfxStyle or "Default",
@@ -1325,7 +1376,8 @@ function WeaponComboEngine:ReleaseM2Charge(
 	origin: CFrame?,
 	now: number?,
 	api: CombatTypes.CombatAPI?,
-	targetPosition: Vector3?
+	targetPosition: Vector3?,
+	facingDirectionXZ: Vector3?
 ): M2Result
 	local currentTime = getNow(now)
 	local state = _chargeByEntityId[entity.Id]
@@ -1378,7 +1430,8 @@ function WeaponComboEngine:ReleaseM2Charge(
 		execTarget,
 		ratio,
 		tierIdx,
-		state.Config.ReleaseAnimKey
+		state.Config.ReleaseAnimKey,
+		facingDirectionXZ
 	)
 end
 

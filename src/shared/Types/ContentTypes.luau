@@ -158,6 +158,16 @@ export type RaceDef = {
 	Bind: HookBinder?,
 }
 
+export type MonsterAttackDelivery = "Melee" | "AoE" | "Projectile"
+
+export type PlayableBounds = {
+	MinX: number,
+	MaxX: number,
+	MinZ: number,
+	MaxZ: number,
+	FloorY: number,
+}
+
 export type MonsterAttackDef = {
 	AttackId: string,
 	Damage: number,
@@ -167,6 +177,43 @@ export type MonsterAttackDef = {
 	CanParry: boolean,
 	Hitbox: CombatTypes.HitboxSpec,
 	Presentation: CombatTypes.PresentationKeys,
+	MinRange: number?,
+	MaxRange: number?,
+	TelegraphShape: CombatTypes.TelegraphShape?,
+	ThreatType: CombatTypes.TelegraphThreatType?,
+	Windup: number?,
+	Recovery: number?,
+	Delivery: MonsterAttackDelivery?,
+	ProjectileSpeed: number?,
+	Weight: number?,
+}
+
+export type AiContext = {
+	Self: CombatTypes.Entity,
+	Position: Vector3,
+	Target: CombatTypes.Entity?,
+	TargetPosition: Vector3?,
+	Distance: number,
+	DeltaY: number,
+	MoveDirection: Vector3,
+	Velocity: Vector3,
+	FacingDir: Vector3,
+	HealthRatio: number,
+	IsDead: boolean,
+	IsChargingM2: boolean,
+	IsDashing: boolean,
+	IsParrying: boolean,
+	FlankSlot: Vector3?,
+	PlayableBounds: PlayableBounds?,
+	WallProximity: number,
+	NearbyAllies: { CombatTypes.Entity },
+	MoveTo: (self: AiContext, pos: Vector3, speedMult: number?) -> (),
+	Strafe: (self: AiContext, targetPos: Vector3, clockwise: boolean, speedMult: number?) -> (),
+	Face: (self: AiContext, pos: Vector3) -> (),
+	TelegraphAttack: (self: AiContext, attackDef: MonsterAttackDef, aimDirOrPos: Vector3?) -> boolean,
+	IsCooldownReady: (self: AiContext, moveId: string) -> boolean,
+	SetCooldown: (self: AiContext, moveId: string, sec: number) -> (),
+	GetAbilityContext: (self: AiContext) -> CombatTypes.AbilityContext?,
 }
 
 export type MonsterDef = {
@@ -186,8 +233,10 @@ export type MonsterDef = {
 	MaxHP: number,
 	MaxPoise: number,
 	MoveSpeed: number,
+	PreferredRange: number?,
 	ShardReward: number,
 	Attacks: { MonsterAttackDef },
+	OnAiTick: ((aiCtx: AiContext) -> boolean)?,
 	Bind: HookBinder?,
 }
 

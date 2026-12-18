@@ -29,6 +29,13 @@ export type LiveMotionAdapter = {
 		velocityVector: Vector3,
 		durationSeconds: number
 	) -> boolean,
+	StartLunge: ((
+		self: LiveMotionAdapter,
+		entity: CombatTypes.Entity,
+		directionXZ: Vector3,
+		distance: number,
+		durationSeconds: number
+	) -> boolean)?,
 	StartLift: (
 		self: LiveMotionAdapter,
 		entity: CombatTypes.Entity,
@@ -365,6 +372,11 @@ function MotionService:StepLunge(
 	local resolvedDuration = if durationSeconds ~= nil and durationSeconds > 0
 		then durationSeconds
 		else DEFAULT_LUNGE_DURATION
+
+	if _liveAdapter ~= nil and _liveAdapter.StartLunge ~= nil then
+		local distance = math.max(0, resolvedSpeed * resolvedDuration)
+		return _liveAdapter:StartLunge(entity, dir, distance, resolvedDuration)
+	end
 
 	return MotionService:ApplyImpulse(entity, dir * resolvedSpeed, resolvedDuration)
 end

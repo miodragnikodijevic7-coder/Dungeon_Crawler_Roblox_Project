@@ -47,6 +47,8 @@ local _activeWobblesByEntityId: { [string]: ProceduralWobble } = {}
 local _defaultAnimateIds: { [Animation]: string } = {}
 local _localEntityId: string? = nil
 local _localWeaponId: string? = nil
+local _hitstopToken = 0
+local _hitstopPausedSpeeds: { [AnimationTrack]: number } = {}
 
 local function preloadRegisteredAnimations(): ()
 	local ids = AnimationRegistry:CollectNonEmptyIds()
@@ -125,6 +127,46 @@ local function findProceduralMotor(model: Model): Motor6D?
 		end
 	end
 	return nil
+end
+
+local function restoreHitstopTracks(): ()
+	for track, prevSpeed in pairs(_hitstopPausedSpeeds) do
+		if track.IsPlaying then
+			track:AdjustSpeed(prevSpeed)
+		end
+	end
+	table.clear(_hitstopPausedSpeeds)
+end
+
+-- Local-only brief animation hitstop (never freezes server physics or co-op teammates).
+local function triggerLocalHitstop(durationSeconds: number): ()
+	local safeDuration = math.clamp(durationSeconds, 0.015, 0.12)
+	local localPlayer = Players.LocalPlayer
+	local character = if localPlayer ~= nil then localPlayer.Character else nil
+	if character == nil then
+		return
+	end
+	local animator = getOrCreateAnimator(character)
+	if animator == nil then
+		return
+	end
+
+	local playingTracks = animator:GetPlayingAnimationTracks()
+	for _, track in ipairs(playingTracks) do
+		if _hitstopPausedSpeeds[track] == nil then
+			_hitstopPausedSpeeds[track] = track.Speed
+		end
+		track:AdjustSpeed(0)
+	end
+
+	_hitstopToken += 1
+	local capturedToken = _hitstopToken
+	task.delay(safeDuration, function()
+		if _hitstopToken ~= capturedToken then
+			return
+		end
+		restoreHitstopTracks()
+	end)
 end
 
 local function clearWobbleForEntity(entityId: string): ()
@@ -408,6 +450,8 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 			stopActiveChargeTrack(entityId)
 		end
 	elseif eventType == "ArenaLoaded" then
+		_hitstopToken += 1
+		restoreHitstopTracks()
 		for entityId in pairs(table.clone(_activeChargeTracksByEntityId)) do
 			stopActiveChargeTrack(entityId)
 		end
@@ -483,6 +527,13 @@ end
 
 local AnimationRouter = {}
 
+function AnimationRouter:TriggerHitstop(durationSeconds: number): ()
+	if not _running then
+		return
+	end
+	triggerLocalHitstop(durationSeconds)
+end
+
 function AnimationRouter:Start(): ()
 	if _running then
 		return
@@ -531,6 +582,8 @@ function AnimationRouter:Stop(): ()
 		_renderConn:Disconnect()
 		_renderConn = nil
 	end
+	_hitstopToken += 1
+	restoreHitstopTracks()
 	for entityId in pairs(table.clone(_activeChargeTracksByEntityId)) do
 		stopActiveChargeTrack(entityId)
 	end

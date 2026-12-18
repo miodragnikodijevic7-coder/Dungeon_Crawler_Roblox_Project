@@ -29,6 +29,7 @@ local HitboxService = require(script.Combat.HitboxService)
 local WeaponComboEngine = require(script.Combat.WeaponComboEngine)
 
 local ArenaBridge = require(script.Presentation.ArenaBridge)
+local EnemyAiBridge = require(script.Presentation.EnemyAiBridge)
 local LiveHitboxAdapter = require(script.Presentation.LiveHitboxAdapter)
 local RewardDraftBridge = require(script.Presentation.RewardDraftBridge)
 local WorldBridge = require(script.Presentation.WorldBridge)
@@ -58,6 +59,7 @@ local _combatApi = CombatController:Init({
 HitboxService:SetLiveAdapter(LiveHitboxAdapter)
 WorldBridge:Init()
 ArenaBridge:Init(runBus)
+EnemyAiBridge:Init()
 
 -- 3. Bind Build Systems & WeaponComboEngine / EncounterResolver dependencies cleanly.
 CombatController:SetScrollHandler(function(
@@ -748,5 +750,6 @@ end
 RunService.Heartbeat:Connect(function(dt: number)
 	CombatController:Tick(dt)
 	RunDirector:Tick(dt)
+	EnemyAiBridge:Step(dt)
 	WorldBridge:Tick(dt)
 end)

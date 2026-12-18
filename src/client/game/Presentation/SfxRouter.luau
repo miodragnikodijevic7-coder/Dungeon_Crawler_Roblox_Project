@@ -21,7 +21,7 @@ local CHARGE_PITCH_START = 0.85
 local CHARGE_PITCH_MAX = 1.45
 local CHARGE_SYNTH_BASE_HZ = 210
 
-export type SfxCategory = "Swing" | "Hit" | "Crit" | "Parry" | "Dash" | "Cast" | "Impact" | "EnemyHit"
+export type SfxCategory = "Swing" | "Hit" | "Crit" | "Parry" | "Dash" | "Cast" | "Impact" | "EnemyHit" | "Telegraph"
 
 export type SfxEntry = {
 	SoundId: string,
@@ -93,6 +93,10 @@ local SFX_REGISTRY: { [string]: SfxEntry } = {
 	Poise_Shatter = makeSfx(0.90, 0.88, 0.98),
 	Heal_Chime = makeSfx(0.65, 0.98, 1.05),
 	Death_Impact = makeSfx(0.80, 0.88, 0.98),
+	TelegraphCue = makeSfx(0.55, 0.98, 1.04),
+	Telegraph_Parriable = makeSfx(0.48, 0.98, 1.05),
+	Telegraph_Unparriable = makeSfx(0.62, 0.88, 0.96),
+	Telegraph_Flash = makeSfx(0.58, 1.00, 1.06),
 
 	-- Scrolls & Runes
 	Scroll_Cast = makeSfx(0.65, 0.96, 1.04),
@@ -127,6 +131,7 @@ local CATEGORY_FALLBACKS: { [SfxCategory]: SfxEntry } = {
 	Cast = makeSfx(0.65, 0.95, 1.06),
 	Impact = makeSfx(0.78, 0.88, 1.00),
 	EnemyHit = makeSfx(0.68, 0.90, 1.02),
+	Telegraph = makeSfx(0.55, 0.96, 1.04),
 }
 
 local CATEGORY_SYNTH_PROFILES: { [string]: SynthProfile } = {
@@ -138,6 +143,7 @@ local CATEGORY_SYNTH_PROFILES: { [string]: SynthProfile } = {
 	Cast = { StartHz = 360, EndHz = 640, Duration = 0.14, Volume = 0.18, Waveform = "Sine" },
 	Impact = { StartHz = 165, EndHz = 58, Duration = 0.18, Volume = 0.24, Waveform = "Sawtooth" },
 	EnemyHit = { StartHz = 195, EndHz = 82, Duration = 0.10, Volume = 0.18, Waveform = "Square" },
+	Telegraph = { StartHz = 680, EndHz = 820, Duration = 0.09, Volume = 0.11, Waveform = "Sine" },
 }
 table.freeze(CATEGORY_SYNTH_PROFILES)
 
@@ -267,6 +273,9 @@ local function resolveCategory(sfxKey: string, eventType: string?, payload: { [s
 	end
 	if string.find(lowerKey, "crit", 1, true) ~= nil or eventType == "WeaponCritical" then
 		return "Crit"
+	end
+	if string.find(lowerKey, "telegraph", 1, true) ~= nil or eventType == "TelegraphCue" or eventType == "TelegraphStart" then
+		return "Telegraph"
 	end
 	if string.find(lowerKey, "parry", 1, true) ~= nil or eventType == "ParrySuccess" or eventType == "ParryStart" or eventType == "ParryFail" then
 		return "Parry"
@@ -745,6 +754,22 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 			end
 			return
 		end
+	elseif eventTypeStr == "TelegraphStart" then
+		local threatType = payload["ThreatType"]
+		if threatType == "Unparriable" then
+			playSfx("Telegraph_Unparriable", entityId, worldPos, eventTypeStr, { Element = "Earth" })
+		else
+			playSfx("Telegraph_Parriable", entityId, worldPos, eventTypeStr, payload)
+		end
+		return
+	elseif eventTypeStr == "TelegraphCue" then
+		local threatType = payload["ThreatType"]
+		if threatType == "Unparriable" then
+			playSfx("Telegraph_Unparriable", entityId, worldPos, eventTypeStr, { Element = "Earth" })
+		else
+			playSfx("Telegraph_Flash", entityId, worldPos, eventTypeStr, payload)
+		end
+		return
 	elseif (eventTypeStr == "DashStart" or eventTypeStr == "ParryStart" or eventTypeStr == "PoiseBreak" or eventTypeStr == "EntityKilled") and entityId ~= nil then
 		stopChargeLoop(entityId)
 	elseif eventTypeStr == "ArenaLoaded" then

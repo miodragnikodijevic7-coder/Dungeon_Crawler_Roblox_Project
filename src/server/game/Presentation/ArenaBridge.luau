@@ -19,6 +19,7 @@ local AssetRegistry = require(ReplicatedStorage.Shared.Assets.AssetRegistry)
 local BiomePresentationRegistry = require(ReplicatedStorage.Shared.Assets.BiomePresentationRegistry)
 local ContentRegistry = require(ReplicatedStorage.Shared.Content.ContentRegistry)
 local CombatTypes = require(ReplicatedStorage.Shared.Types.CombatTypes)
+local ContentTypes = require(ReplicatedStorage.Shared.Types.ContentTypes)
 local RunTypes = require(ReplicatedStorage.Shared.Types.RunTypes)
 
 local PresentationBus = require(ServerScriptService.Shared.PresentationBus)
@@ -29,6 +30,7 @@ local WorldBridge = require(script.Parent.WorldBridge)
 
 local ACTIVE_ARENA_NAME = "ActiveArena"
 local ARENA_ORIGIN_Y = 0.25 -- Slight vertical lift avoids Z-fighting with any default Y=0 Studio Baseplate.
+local DEFAULT_PLAYABLE_INSET_STUDS = 2.5 -- Inset inside ClipWalls so enemies never clip perimeter walls.
 
 local PORTAL_INACTIVE_COLOR = Color3.fromRGB(62, 70, 82)
 local PORTAL_ACTIVE_COLOR = Color3.fromRGB(92, 224, 255)
@@ -649,6 +651,90 @@ function ArenaBridge:GetActiveArena(): Model?
 		return _activeArena
 	end
 	return nil
+end
+
+export type PlayableBounds = ContentTypes.PlayableBounds
+
+-- Returns the current room's walkable floor rectangle (distinct from Markers/CameraBounds),
+-- inset slightly from perimeter ClipWalls so enemies never clip walls.
+function ArenaBridge:GetPlayableBounds(insetStuds: number?): PlayableBounds?
+	local arena = ArenaBridge:GetActiveArena()
+	if arena == nil then
+		local wsArena = Workspace:FindFirstChild(ACTIVE_ARENA_NAME)
+		if wsArena ~= nil and wsArena:IsA("Model") then
+			arena = wsArena
+		end
+	end
+	if arena == nil then
+		return nil
+	end
+
+	local floor: BasePart? = nil
+	local geometry = arena:FindFirstChild("Geometry")
+	if geometry ~= nil then
+		local arenaFloor = geometry:FindFirstChild("ArenaFloor")
+		if arenaFloor ~= nil and arenaFloor:IsA("BasePart") then
+			floor = arenaFloor
+		end
+	end
+	if floor == nil and arena.PrimaryPart ~= nil then
+		floor = arena.PrimaryPart
+	end
+	if floor == nil then
+		return nil
+	end
+
+	local halfX = floor.Size.X * 0.5
+	local halfZ = floor.Size.Z * 0.5
+	local corners = {
+		floor.CFrame:PointToWorldSpace(Vector3.new(-halfX, 0, -halfZ)),
+		floor.CFrame:PointToWorldSpace(Vector3.new(halfX, 0, -halfZ)),
+		floor.CFrame:PointToWorldSpace(Vector3.new(-halfX, 0, halfZ)),
+		floor.CFrame:PointToWorldSpace(Vector3.new(halfX, 0, halfZ)),
+	}
+
+	local minX = math.huge
+	local maxX = -math.huge
+	local minZ = math.huge
+	local maxZ = -math.huge
+	for _, corner in ipairs(corners) do
+		if corner.X < minX then
+			minX = corner.X
+		end
+		if corner.X > maxX then
+			maxX = corner.X
+		end
+		if corner.Z < minZ then
+			minZ = corner.Z
+		end
+		if corner.Z > maxZ then
+			maxZ = corner.Z
+		end
+	end
+
+	local inset = math.max(0, if insetStuds ~= nil then insetStuds else DEFAULT_PLAYABLE_INSET_STUDS)
+	local centerX = (minX + maxX) * 0.5
+	local centerZ = (minZ + maxZ) * 0.5
+	local insetMinX = minX + inset
+	local insetMaxX = maxX - inset
+	local insetMinZ = minZ + inset
+	local insetMaxZ = maxZ - inset
+	if insetMinX > insetMaxX then
+		insetMinX = centerX
+		insetMaxX = centerX
+	end
+	if insetMinZ > insetMaxZ then
+		insetMinZ = centerZ
+		insetMaxZ = centerZ
+	end
+
+	return {
+		MinX = insetMinX,
+		MaxX = insetMaxX,
+		MinZ = insetMinZ,
+		MaxZ = insetMaxZ,
+		FloorY = floor.Position.Y + floor.Size.Y * 0.5,
+	}
 end
 
 function ArenaBridge:GetPlayerSpawnCFrame(playerOrSlot: Player | number): CFrame

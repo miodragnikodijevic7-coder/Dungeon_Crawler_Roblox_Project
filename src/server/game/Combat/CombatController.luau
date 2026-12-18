@@ -7,6 +7,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local ServerScriptService = game:GetService("ServerScriptService")
 
+local CombatConstants = require(ReplicatedStorage.Shared.Config.CombatConstants)
 local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
 local CombatTypes = require(ReplicatedStorage.Shared.Types.CombatTypes)
 
@@ -23,6 +24,7 @@ local HitboxService = require(script.Parent.HitboxService)
 local ManaService = require(script.Parent.ManaService)
 local MotionService = require(script.Parent.MotionService)
 local StatusEffectService = require(script.Parent.StatusEffectService)
+local TelegraphService = require(script.Parent.TelegraphService)
 local WeaponComboEngine = require(script.Parent.WeaponComboEngine)
 
 local ScrollService = require(script.Parent.Parent.Systems.ScrollService)
@@ -66,12 +68,27 @@ local VALID_INTENTS: { [string]: boolean } = {
 	Scroll2 = true,
 }
 
+local DASH_ATTACK_CANCEL_RATIO = CombatConstants.Dash.AttackCancelRatio
+local DASH_BUFFER_EXPIRY_GRACE_SECONDS = 0.05
+local EPSILON = 1e-6
+
+type BufferedDashIntent = {
+	Entity: CombatTypes.Entity,
+	Intent: CombatIntentKind,
+	ScrollSlot: number?,
+	DirectionXZ: Vector3?,
+	TargetPosition: Vector3?,
+	Origin: CFrame?,
+	ExpiresAt: number,
+}
+
 local _combatApi: CombatTypes.CombatAPI? = nil
 local _scrollHandler: ScrollHandler? = nil
 local _clockOverride: (() -> number)? = nil
 local _scopedNowStack: { number } = {}
 local _tempModSeq = 0
 local _remoteConn: RBXScriptConnection? = nil
+local _bufferedDashIntents: { [string]: BufferedDashIntent } = {}
 
 local function getNow(now: number?): number
 	if now ~= nil then
@@ -139,7 +156,22 @@ local function buildCombatAPI(): CombatTypes.CombatAPI
 			source: CombatTypes.Entity,
 			meta: CombatTypes.AbilityContextMeta?
 		): CombatTypes.AbilityContext
-			return AbilityContext.new(source, selfApi, meta)
+			local ctx = AbilityContext.new(source, selfApi, meta)
+			ctx.StartTelegraph = function(
+				_self: CombatTypes.AbilityContext,
+				spec: CombatTypes.TelegraphSpec
+			): CombatTypes.TelegraphHandle
+				local resolvedSpec = spec
+				if resolvedSpec.EncounterId == nil and ctx.EncounterId ~= nil then
+					resolvedSpec = table.clone(spec)
+					resolvedSpec.EncounterId = ctx.EncounterId
+				end
+				return TelegraphService:StartTelegraph(source, resolvedSpec)
+			end
+			ctx.CancelTelegraphs = function(_self: CombatTypes.AbilityContext, reason: string?): number
+				return TelegraphService:CancelEntity(source.Id, reason)
+			end
+			return ctx
 		end,
 
 		SpendMana = function(_self: CombatTypes.CombatAPI, entity: CombatTypes.Entity, amount: number): boolean
@@ -237,6 +269,109 @@ local function buildCombatAPI(): CombatTypes.CombatAPI
 	return api
 end
 
+local function isFiniteNumber(n: number): boolean
+	return n == n and math.abs(n) ~= math.huge
+end
+
+local function tryFlattenXZ(vec: Vector3?): Vector3?
+	if vec == nil then
+		return nil
+	end
+	if not isFiniteNumber(vec.X) or not isFiniteNumber(vec.Z) then
+		return nil
+	end
+	local flat = Vector3.new(vec.X, 0, vec.Z)
+	if flat.Magnitude > 1e-4 then
+		return flat.Unit
+	end
+	return nil
+end
+
+local function clearBufferedDashIntent(entityId: string): ()
+	_bufferedDashIntents[entityId] = nil
+end
+
+local function storeBufferedDashIntent(
+	entity: CombatTypes.Entity,
+	intent: CombatIntentKind,
+	scrollSlot: number?,
+	facingDirXZ: Vector3?,
+	targetPosition: Vector3?,
+	origin: CFrame?,
+	currentTime: number
+): ()
+	local remaining = DefenseService:GetDashTimeRemaining(entity, currentTime)
+	local ttl = if remaining ~= nil
+		then remaining + DASH_BUFFER_EXPIRY_GRACE_SECONDS
+		else CombatConstants.Dash.DurationSeconds + DASH_BUFFER_EXPIRY_GRACE_SECONDS
+	_bufferedDashIntents[entity.Id] = {
+		Entity = entity,
+		Intent = intent,
+		ScrollSlot = scrollSlot,
+		DirectionXZ = facingDirXZ,
+		TargetPosition = targetPosition,
+		Origin = origin,
+		ExpiresAt = currentTime + ttl,
+	}
+end
+
+local CombatController = {}
+
+local function processBufferedDashIntents(currentTime: number): ()
+	if next(_bufferedDashIntents) == nil then
+		return
+	end
+
+	local snapshotIds: { string } = {}
+	for entityId in pairs(_bufferedDashIntents) do
+		table.insert(snapshotIds, entityId)
+	end
+
+	for _, entityId in ipairs(snapshotIds) do
+		local buffered = _bufferedDashIntents[entityId]
+		if buffered == nil then
+			continue
+		end
+
+		local entity = EntityManager:GetEntity(entityId) or buffered.Entity
+		if
+			entity.CombatState == "Dead"
+			or entity.HP <= 0
+			or entity.CombatState == "Staggered"
+			or entity.CombatState == "Parrying"
+			or StatusEffectService:IsControlLocked(entity, currentTime)
+			or DefenseService:GetParryPhase(entity, currentTime) ~= "None"
+			or currentTime > buffered.ExpiresAt + EPSILON
+		then
+			_bufferedDashIntents[entityId] = nil
+			continue
+		end
+
+		local progress = DefenseService:GetDashProgress(entity, currentTime)
+		local canFireNow = false
+		if progress ~= nil then
+			if (progress + EPSILON) >= DASH_ATTACK_CANCEL_RATIO then
+				canFireNow = true
+			end
+		elseif entity.CombatState ~= "Dashing" then
+			canFireNow = true
+		end
+
+		if canFireNow then
+			_bufferedDashIntents[entityId] = nil
+			if entity.CombatState == "Dashing" then
+				DefenseService:CancelDash(entity, "DashBufferCancel", currentTime)
+			end
+			local replayPayload: CombatIntentPayload = {
+				Origin = buffered.Origin,
+				Direction = buffered.DirectionXZ,
+				TargetPosition = buffered.TargetPosition,
+			}
+			CombatController:HandleIntent(entity, buffered.Intent, replayPayload, currentTime)
+		end
+	end
+end
+
 local function coerceRemotePayload(raw: unknown): CombatIntentPayload?
 	if typeof(raw) ~= "table" then
 		return nil
@@ -247,15 +382,16 @@ local function coerceRemotePayload(raw: unknown): CombatIntentPayload?
 		payload.Origin = tbl["Origin"] :: CFrame
 	end
 	if typeof(tbl["Direction"]) == "Vector3" then
-		payload.Direction = tbl["Direction"] :: Vector3
+		payload.Direction = tryFlattenXZ(tbl["Direction"] :: Vector3)
 	end
 	if typeof(tbl["TargetPosition"]) == "Vector3" then
-		payload.TargetPosition = tbl["TargetPosition"] :: Vector3
+		local t = tbl["TargetPosition"] :: Vector3
+		if isFiniteNumber(t.X) and isFiniteNumber(t.Y) and isFiniteNumber(t.Z) then
+			payload.TargetPosition = t
+		end
 	end
 	return payload
 end
-
-local CombatController = {}
 
 function CombatController:GetCombatAPI(): CombatTypes.CombatAPI
 	if _combatApi == nil then
@@ -277,12 +413,14 @@ function CombatController:Init(options: InitOptions?): CombatTypes.CombatAPI
 	StatusEffectService:SetClock(clockProxy)
 	CombatScheduler:SetClock(clockProxy)
 	MotionService:SetClock(clockProxy)
+	TelegraphService:SetClock(clockProxy)
 	ScrollService:SetClock(clockProxy)
 
 	local api = CombatController:GetCombatAPI()
 	Services:SetCombatAPI(api)
 
 	local runBus = if options ~= nil and options.RunBus ~= nil then options.RunBus else Services.RunBus
+	TelegraphService:Init(runBus)
 	if runBus ~= nil then
 		ManaService:BindRunBus(runBus)
 		CombatScheduler:BindRunBus(runBus)
@@ -325,6 +463,7 @@ function CombatController:SetClock(clockFn: (() -> number)?): ()
 	StatusEffectService:SetClock(proxy)
 	CombatScheduler:SetClock(proxy)
 	MotionService:SetClock(proxy)
+	TelegraphService:SetClock(proxy)
 	ScrollService:SetClock(proxy)
 end
 
@@ -344,7 +483,9 @@ function CombatController:RegisterEntity(entity: CombatTypes.Entity, weaponId: s
 end
 
 function CombatController:UnregisterEntity(entity: CombatTypes.Entity): ()
+	clearBufferedDashIntent(entity.Id)
 	HitboxService:CancelEntityHitboxes(entity.Id)
+	TelegraphService:CancelEntity(entity.Id, "Unregistered")
 	StatusEffectService:ClearEntity(entity.Id)
 	CombatScheduler:CancelEntity(entity.Id)
 	MotionService:ClearEntity(entity.Id)
@@ -362,6 +503,10 @@ function CombatController:IsChargingM2(entity: CombatTypes.Entity, now: number?)
 	return WeaponComboEngine:IsChargingM2(entity, now)
 end
 
+function CombatController:GetDashCancelRatio(): number
+	return DASH_ATTACK_CANCEL_RATIO
+end
+
 function CombatController:GetChargeMoveSpeedMultiplier(entity: CombatTypes.Entity, now: number?): number
 	return WeaponComboEngine:GetChargeMoveSpeedMultiplier(entity, now)
 end
@@ -370,10 +515,12 @@ function CombatController:Tick(dt: number, now: number?): ()
 	local currentTime = getNow(now)
 	runWithScopedNow(currentTime, function()
 		DefenseService:Step(currentTime)
+		processBufferedDashIntents(currentTime)
 		WeaponComboEngine:Tick(dt, currentTime)
 		StatusEffectService:Tick(dt, currentTime)
 		CombatScheduler:Tick(dt, currentTime)
 		MotionService:Tick(dt, currentTime)
+		TelegraphService:Tick(dt, currentTime)
 		ManaService:Tick(dt, currentTime)
 	end)
 end
@@ -395,6 +542,7 @@ function CombatController:HandleIntent(
 
 	local currentTime = getNow(now)
 	if entity.CombatState == "Dead" or entity.HP <= 0 then
+		clearBufferedDashIntent(entity.Id)
 		return {
 			Accepted = false,
 			Intent = intent,
@@ -413,13 +561,28 @@ function CombatController:HandleIntent(
 
 	runWithScopedNow(currentTime, function()
 		local targetPosition = if payload ~= nil then payload.TargetPosition else nil
+		local facingDirXZ = if payload ~= nil then tryFlattenXZ(payload.Direction) else nil
 		if intent == "M1" then
 			local res = WeaponComboEngine:ExecuteM1(
 				entity,
 				if payload ~= nil then payload.Origin else nil,
 				currentTime,
-				targetPosition
+				targetPosition,
+				facingDirXZ
 			)
+			if res.Success then
+				clearBufferedDashIntent(entity.Id)
+			elseif res.Reason == "Dashing" then
+				storeBufferedDashIntent(
+					entity,
+					"M1",
+					nil,
+					facingDirXZ,
+					targetPosition,
+					if payload ~= nil then payload.Origin else nil,
+					currentTime
+				)
+			end
 			result = {
 				Accepted = res.Success,
 				Intent = intent,
@@ -427,8 +590,19 @@ function CombatController:HandleIntent(
 				Data = res,
 			}
 		elseif intent == "M2Start" then
-			local canCastM2, m2BlockReason = DefenseService:CanPerformAction(entity, currentTime, "M2")
+			local canCastM2, m2BlockReason = DefenseService:CanPerformAction(entity, currentTime, "M2Start")
 			if not canCastM2 then
+				if m2BlockReason == "Dashing" then
+					storeBufferedDashIntent(
+						entity,
+						"M2Start",
+						nil,
+						facingDirXZ,
+						targetPosition,
+						if payload ~= nil then payload.Origin else nil,
+						currentTime
+					)
+				end
 				result = {
 					Accepted = false,
 					Intent = intent,
@@ -441,8 +615,12 @@ function CombatController:HandleIntent(
 					if payload ~= nil then payload.Origin else nil,
 					currentTime,
 					api,
-					targetPosition
+					targetPosition,
+					facingDirXZ
 				)
+				if res.Success then
+					clearBufferedDashIntent(entity.Id)
+				end
 				result = {
 					Accepted = res.Success,
 					Intent = intent,
@@ -456,7 +634,8 @@ function CombatController:HandleIntent(
 				if payload ~= nil then payload.Origin else nil,
 				currentTime,
 				api,
-				targetPosition
+				targetPosition,
+				facingDirXZ
 			)
 			result = {
 				Accepted = res.Success,
@@ -467,6 +646,17 @@ function CombatController:HandleIntent(
 		elseif intent == "M2" then
 			local canCastM2, m2BlockReason = DefenseService:CanPerformAction(entity, currentTime, "M2")
 			if not canCastM2 then
+				if m2BlockReason == "Dashing" then
+					storeBufferedDashIntent(
+						entity,
+						"M2",
+						nil,
+						facingDirXZ,
+						targetPosition,
+						if payload ~= nil then payload.Origin else nil,
+						currentTime
+					)
+				end
 				result = {
 					Accepted = false,
 					Intent = intent,
@@ -479,8 +669,12 @@ function CombatController:HandleIntent(
 					if payload ~= nil then payload.Origin else nil,
 					currentTime,
 					api,
-					targetPosition
+					targetPosition,
+					facingDirXZ
 				)
+				if res.Success then
+					clearBufferedDashIntent(entity.Id)
+				end
 				result = {
 					Accepted = res.Success,
 					Intent = intent,
@@ -491,7 +685,7 @@ function CombatController:HandleIntent(
 		elseif intent == "Dash" then
 			local ok, ctx, reason = DefenseService:TryDash(
 				entity,
-				if payload ~= nil then payload.Direction else nil,
+				facingDirXZ,
 				currentTime
 			)
 			result = {
@@ -501,6 +695,7 @@ function CombatController:HandleIntent(
 				Data = ctx,
 			}
 		elseif intent == "Parry" then
+			clearBufferedDashIntent(entity.Id)
 			local parryOptions: DefenseService.ParryOptions? = if payload ~= nil and payload.WindupSeconds ~= nil
 				then { WindupSeconds = payload.WindupSeconds }
 				else nil
@@ -513,29 +708,47 @@ function CombatController:HandleIntent(
 			}
 		elseif intent == "Scroll1" or intent == "Scroll2" then
 			local slotIndex = if intent == "Scroll1" then 1 else 2
-			if _scrollHandler ~= nil then
-				local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime, "Scroll")
-				if not canAct then
-					result = {
-						Accepted = false,
-						Intent = intent,
-						Reason = blockReason,
-						Data = nil,
-					}
-				else
-					local ok, reason, ctx = _scrollHandler(entity, slotIndex, payload, currentTime)
+			local canCastScroll, scrollBlockReason = DefenseService:CanPerformAction(entity, currentTime, "Scroll")
+			if not canCastScroll then
+				if scrollBlockReason == "Dashing" then
+					storeBufferedDashIntent(
+						entity,
+						intent,
+						slotIndex,
+						facingDirXZ,
+						targetPosition,
+						if payload ~= nil then payload.Origin else nil,
+						currentTime
+					)
+				end
+				result = {
+					Accepted = false,
+					Intent = intent,
+					Reason = scrollBlockReason,
+					Data = nil,
+				}
+			else
+				if facingDirXZ ~= nil then
+					local pos = entity.CFrame.Position
+					entity.CFrame = CFrame.lookAt(pos, pos + facingDirXZ, Vector3.yAxis)
+				end
+				local ok: boolean
+				local reason: string?
+				local ctx: CombatTypes.ScrollCastContext?
+				if _scrollHandler ~= nil then
+					ok, reason, ctx = _scrollHandler(entity, slotIndex, payload, currentTime)
 					if ok then
 						ManaService:MarkInCombat(entity, currentTime)
 					end
-					result = {
-						Accepted = ok,
-						Intent = intent,
-						Reason = reason,
-						Data = ctx,
-					}
+				else
+					ok, reason, ctx = ScrollService:CastScroll(entity, slotIndex, targetPosition, currentTime)
 				end
-			else
-				local ok, reason, ctx = ScrollService:CastScroll(entity, slotIndex, targetPosition, currentTime)
+				if ok then
+					clearBufferedDashIntent(entity.Id)
+					if entity.CombatState == "Dashing" then
+						DefenseService:CancelDash(entity, "DashScrollCancel", currentTime)
+					end
+				end
 				result = {
 					Accepted = ok,
 					Intent = intent,
@@ -557,6 +770,7 @@ function CombatController:Reset(): ()
 	_scrollHandler = nil
 	_clockOverride = nil
 	table.clear(_scopedNowStack)
+	table.clear(_bufferedDashIntents)
 	_tempModSeq = 0
 	_combatApi = nil
 
@@ -565,6 +779,7 @@ function CombatController:Reset(): ()
 	StatusEffectService:Reset()
 	CombatScheduler:Reset()
 	MotionService:Reset()
+	TelegraphService:Reset()
 	ManaService:Reset()
 	ScrollService:SetClock(nil)
 	DamagePipeline:SetClock(nil)

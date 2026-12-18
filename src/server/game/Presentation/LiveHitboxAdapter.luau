@@ -431,20 +431,32 @@ end
 
 -- Originate ranged scans and projectile casts directly from HumanoidRootPart (with safe torso/chest Y
 -- clearance above floor contact) along the flattened XZ HumanoidRootPart.CFrame.LookVector.
-local function getRangedOriginAndFacing(source: CombatTypes.Entity, origin: CFrame?): (Vector3, Vector3)
+-- When preferHitOrigin is true (enemy non-soft-aim shots), prefer the rig's HitOrigin attachment per WORLD_CONTRACT.md.
+local function getRangedOriginAndFacing(
+	source: CombatTypes.Entity,
+	origin: CFrame?,
+	preferHitOrigin: boolean?
+): (Vector3, Vector3)
 	local entityModel = _entityModelsById[source.Id]
 	if entityModel == nil and source.Player ~= nil then
 		entityModel = source.Player.Character
 	end
 
 	if entityModel ~= nil and entityModel.Parent ~= nil then
-		local hrp = entityModel:FindFirstChild("HumanoidRootPart")
-		if hrp ~= nil and hrp:IsA("BasePart") then
-			return hrp.Position + Vector3.new(0, PROJECTILE_LAUNCH_Y_OFFSET, 0), flattenXZ(hrp.CFrame.LookVector)
+		local primary = entityModel:FindFirstChild("HumanoidRootPart") or entityModel.PrimaryPart
+		local facingXZ = if primary ~= nil and primary:IsA("BasePart")
+			then flattenXZ(primary.CFrame.LookVector)
+			else flattenXZ((origin or source.CFrame).LookVector)
+
+		if preferHitOrigin == true then
+			local hitOrigin = entityModel:FindFirstChild("HitOrigin", true)
+			if hitOrigin ~= nil and hitOrigin:IsA("Attachment") then
+				return hitOrigin.WorldPosition, facingXZ
+			end
 		end
-		if entityModel.PrimaryPart ~= nil then
-			return entityModel.PrimaryPart.Position + Vector3.new(0, PROJECTILE_LAUNCH_Y_OFFSET, 0),
-				flattenXZ(entityModel.PrimaryPart.CFrame.LookVector)
+
+		if primary ~= nil and primary:IsA("BasePart") then
+			return primary.Position + Vector3.new(0, PROJECTILE_LAUNCH_Y_OFFSET, 0), facingXZ
 		end
 	end
 
@@ -605,14 +617,29 @@ end
 -- HITBOX_SPEC.md Section 4.1:
 -- Full 360° XZ character-facing directional targeting (originating from HumanoidRootPart, Y-ignored,
 -- corridor half-width OR 28° half-angle soft-aim cone) -> exact 3D elevation-locked launchDir with ZERO velocity prediction.
+-- When disableSoftAim == true (enemy telegraphed Line shots), bypasses soft-aim assist and fires strictly along explicitDirection / aimXZ.
 function LiveHitboxAdapter:ResolveRangedLaunch(
 	source: CombatTypes.Entity,
 	spec: CombatTypes.HitboxSpec,
 	origin: CFrame?,
-	_targetPosition: Vector3?
+	_targetPosition: Vector3?,
+	disableSoftAim: boolean?,
+	explicitDirection: Vector3?
 ): (Vector3, Vector3, string?)
-	-- 1. Extract HumanoidRootPart origin & flattened 360° XZ character facing vector (never mouse aim).
-	local spawnPos, aimXZ = getRangedOriginAndFacing(source, origin)
+	-- 1. Extract HumanoidRootPart / HitOrigin origin & flattened 360° XZ character facing vector (never mouse aim).
+	local spawnPos, aimXZ = getRangedOriginAndFacing(source, origin, disableSoftAim)
+	if explicitDirection ~= nil and explicitDirection.Magnitude > 1e-4 then
+		aimXZ = flattenXZ(explicitDirection)
+	end
+
+	-- Strict directional mode for enemy telegraphed Line shots: zero corridor/cone soft-aim assist.
+	if disableSoftAim == true then
+		local strictDir = if explicitDirection ~= nil and explicitDirection.Magnitude > 1e-4
+			then explicitDirection.Unit
+			else aimXZ
+		return spawnPos, strictDir, nil
+	end
+
 	local perpXZ = Vector3.new(-aimXZ.Z, 0, aimXZ.X) -- unit perpendicular axis in arbitrary XZ space
 	local range = math.max(1, spec.Range or 30.0)
 
@@ -1019,8 +1046,15 @@ function LiveHitboxAdapter.LaunchProjectile(
 			request.OnLaunch()
 		end
 
-		local spawnPos, launchDir, lockedTargetId =
-			LiveHitboxAdapter:ResolveRangedLaunch(source, spec, request.Origin, nil)
+		local disableSoftAim = request.DisableSoftAim == true
+		local spawnPos, launchDir, lockedTargetId = LiveHitboxAdapter:ResolveRangedLaunch(
+			source,
+			spec,
+			request.Origin,
+			nil,
+			disableSoftAim,
+			request.Direction
+		)
 
 		local pierceEnemies = if request.PierceEnemies ~= nil then request.PierceEnemies else (spec.PierceEnemies == true)
 		local pierceWalls = if request.PierceWalls ~= nil then request.PierceWalls else (spec.PierceWalls == true)
@@ -1031,7 +1065,9 @@ function LiveHitboxAdapter.LaunchProjectile(
 
 		local range = math.max(1, spec.Range or 30.0)
 		local speed = math.max(1, spec.ProjectileSpeed or 60.0)
-		local radius = math.max(spec.Radius or 1.5, MIN_PROJECTILE_SWEEP_RADIUS)
+		local radius = if disableSoftAim
+			then math.max(spec.Radius or 1.5, 0.75)
+			else math.max(spec.Radius or 1.5, MIN_PROJECTILE_SWEEP_RADIUS)
 		local useLifetime = explicitLifetime ~= nil and explicitLifetime > 0
 		local maxLifetime = if useLifetime then (explicitLifetime :: number) else (range / speed)
 		local effectiveRange = if useLifetime then (speed * maxLifetime) else range

@@ -112,9 +112,19 @@ local ELEMENT_COLORS: { [string]: Color3 } = {
 table.freeze(ELEMENT_COLORS)
 
 local _running = false
+local _isOpen = false
 local _gui: ScreenGui? = nil
 local _syncConn: RBXScriptConnection? = nil
+local _arenaEventConn: RBXScriptConnection? = nil
+local _remotesChildConn: RBXScriptConnection? = nil
 local _remotes: Remotes.LobbyRemotes? = nil
+
+local function setLobbyModalAttr(isOpen: boolean): ()
+	local localPlayer = Players.LocalPlayer
+	if localPlayer ~= nil then
+		localPlayer:SetAttribute("LobbyUiOpen", isOpen)
+	end
+end
 
 -- UI container refs
 local _shardLabel: TextLabel? = nil
@@ -1671,6 +1681,9 @@ local function renderPartyBar(): ()
 end
 
 renderAll = function(): ()
+	if not _isOpen then
+		return
+	end
 	renderHeader()
 	local body = _workspaceBody
 	if body ~= nil then
@@ -2109,7 +2122,8 @@ local function parseLobbySync(rawSync: unknown): ()
 		end
 	end
 
-	-- Studio launch handoff feedback & general action feedback
+	-- Close Lobby UI immediately when a party starts launching or transitions into active gameplay.
+	local shouldCloseForLaunch = false
 	if typeof(tbl["StudioLaunch"]) == "table" then
 		local sl = tbl["StudioLaunch"] :: { [string]: unknown }
 		_feedbackText = string.format(
@@ -2118,6 +2132,7 @@ local function parseLobbySync(rawSync: unknown): ()
 			lookupDisplayName(if typeof(sl["ActId"]) == "string" then sl["ActId"] :: string else nil)
 		)
 		_feedbackColor = Theme.Gold
+		shouldCloseForLaunch = true
 	elseif typeof(tbl["Feedback"]) == "table" then
 		local fb = tbl["Feedback"] :: { [string]: unknown }
 		local ok = fb["Ok"] == true
@@ -2135,6 +2150,7 @@ local function parseLobbySync(rawSync: unknown): ()
 		elseif action == "LaunchParty" then
 			_feedbackText = "Launching party into Vespera..."
 			_feedbackColor = Theme.Success
+			shouldCloseForLaunch = true
 		elseif action == "CreateParty" then
 			_feedbackText = "Party created! Configure your Vigil, Ready Up, and Start Run."
 			_feedbackColor = Theme.Aether
@@ -2144,16 +2160,79 @@ local function parseLobbySync(rawSync: unknown): ()
 		end
 	end
 
+	if _party ~= nil and _party.IsLaunching then
+		shouldCloseForLaunch = true
+	end
+
+	if shouldCloseForLaunch then
+		_isOpen = false
+		if _gui ~= nil then
+			_gui.Enabled = false
+		end
+		setLobbyModalAttr(false)
+		return
+	end
+
 	renderAll()
 end
 
 local LobbyUi = {}
+
+local function connectArenaLoadedWatcher(): ()
+	if _arenaEventConn ~= nil then
+		_arenaEventConn:Disconnect()
+		_arenaEventConn = nil
+	end
+	if _remotesChildConn ~= nil then
+		_remotesChildConn:Disconnect()
+		_remotesChildConn = nil
+	end
+
+	local function bindIfPresent(inst: Instance?): boolean
+		if inst ~= nil and inst:IsA("RemoteEvent") and inst.Name == Remotes.Names.Game.PresentationEvent then
+			_arenaEventConn = inst.OnClientEvent:Connect(function(eventType: unknown)
+				if eventType == "ArenaLoaded" then
+					LobbyUi:Close()
+				end
+			end)
+			return true
+		end
+		return false
+	end
+
+	local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+	if remotesFolder == nil then
+		return
+	end
+	if bindIfPresent(remotesFolder:FindFirstChild(Remotes.Names.Game.PresentationEvent)) then
+		return
+	end
+	_remotesChildConn = remotesFolder.ChildAdded:Connect(function(child: Instance)
+		if bindIfPresent(child) and _remotesChildConn ~= nil then
+			_remotesChildConn:Disconnect()
+			_remotesChildConn = nil
+		end
+	end)
+end
+
+function LobbyUi:IsOpen(): boolean
+	return _isOpen
+end
+
+function LobbyUi:Close(): ()
+	_isOpen = false
+	if _gui ~= nil then
+		_gui.Enabled = false
+	end
+	setLobbyModalAttr(false)
+end
 
 function LobbyUi:Start(): ()
 	if _running then
 		return
 	end
 	_running = true
+	_isOpen = true
 
 	local localPlayer = Players.LocalPlayer
 	if localPlayer == nil then
@@ -2162,10 +2241,14 @@ function LobbyUi:Start(): ()
 	local playerGui = localPlayer:WaitForChild("PlayerGui")
 	assert(playerGui:IsA("PlayerGui"), "PlayerGui expected")
 
-	_gui = buildGui(playerGui)
+	setLobbyModalAttr(true)
+	local gui = buildGui(playerGui)
+	gui.Enabled = true
+	_gui = gui
 	local remotes = Remotes.GetLobbyRemotes()
 	_remotes = remotes
 	_syncConn = remotes.LobbyStateSync.OnClientEvent:Connect(parseLobbySync)
+	connectArenaLoadedWatcher()
 
 	renderAll()
 	remotes.LobbyAction:FireServer("RequestSync")
@@ -2177,10 +2260,20 @@ function LobbyUi:Stop(): ()
 		return
 	end
 	_running = false
+	_isOpen = false
+	setLobbyModalAttr(false)
 
 	if _syncConn ~= nil then
 		_syncConn:Disconnect()
 		_syncConn = nil
+	end
+	if _arenaEventConn ~= nil then
+		_arenaEventConn:Disconnect()
+		_arenaEventConn = nil
+	end
+	if _remotesChildConn ~= nil then
+		_remotesChildConn:Disconnect()
+		_remotesChildConn = nil
 	end
 	if _gui ~= nil then
 		_gui:Destroy()

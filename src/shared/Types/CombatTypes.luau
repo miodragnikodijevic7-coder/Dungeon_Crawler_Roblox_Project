@@ -106,6 +106,31 @@ export type ChargeInterruptPolicy = "AnyHit" | "PoiseBreakOnly" | "Uninterruptib
 export type ProjectileVisualStyle = "Bolt" | "Orb" | "Lance" | "AirSlash"
 export type DamageType = "Physical" | "Aether" | "Fire" | "Water" | "Earth" | "Air" | "Spirit" | "True"
 export type HitboxShape = "Box" | "Sphere" | "Cone" | "Capsule" | "Projectile"
+export type TelegraphShape = "Circle" | "Line" | "Cone"
+export type TelegraphThreatType = "Parriable" | "Unparriable"
+
+export type TelegraphSpec = {
+	Shape: TelegraphShape,
+	CFrame: CFrame?,
+	Position: Vector3?,
+	Direction: Vector3?,
+	Radius: number?,
+	Length: number?,
+	Width: number?,
+	AngleDeg: number?,
+	Duration: number,
+	ThreatType: TelegraphThreatType,
+	AttackId: string?,
+	EncounterId: string?,
+	OnCommit: ((telegraphId: string) -> ())?,
+	OnCancel: ((telegraphId: string, reason: string) -> ())?,
+}
+
+export type TelegraphHandle = {
+	Id: string,
+	Cancel: (self: TelegraphHandle, reason: string?) -> boolean,
+	IsActive: (self: TelegraphHandle) -> boolean,
+}
 
 export type HitboxSpec = {
 	Shape: HitboxShape,
@@ -129,6 +154,8 @@ export type ProjectileLaunchRequest = {
 	Source: Entity,
 	Spec: HitboxSpec,
 	Origin: CFrame?,
+	Direction: Vector3?,
+	DisableSoftAim: boolean?,
 	TargetPosition: Vector3?,
 	WindupSeconds: number?,
 	ProjectileId: string?,
@@ -380,6 +407,8 @@ export type AbilityContext = {
 	PlayAnim: (self: AbilityContext, targetEntity: Entity, animKey: string, opts: PlayAnimOpts?) -> (),
 	EmitCue: (self: AbilityContext, cueType: VfxCueType, payload: VfxCuePayload) -> (),
 	PlaySfx: (self: AbilityContext, sfxKey: string, position: Vector3?, entityId: string?) -> (),
+	StartTelegraph: ((self: AbilityContext, spec: TelegraphSpec) -> TelegraphHandle)?,
+	CancelTelegraphs: ((self: AbilityContext, reason: string?) -> number)?,
 	CancelTimers: (self: AbilityContext) -> (),
 }
 

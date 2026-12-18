@@ -28,6 +28,7 @@ type TimedShieldEntry = {
 type EntityDefenseState = {
 	Entity: CombatTypes.Entity,
 	IFrameEndsAt: number,
+	DashStartedAt: number,
 	DashEndsAt: number,
 	ActiveDash: CombatTypes.DashContext?,
 	ParryPhase: ParryPhase,
@@ -39,9 +40,19 @@ type EntityDefenseState = {
 	TimedShields: { TimedShieldEntry },
 }
 
+local DASH_ATTACK_CANCEL_RATIO = CombatConstants.Dash.AttackCancelRatio
 local DEFAULT_PARRY_WINDUP_SECONDS = 0
 local DEFAULT_STAGGER_SECONDS = 1.0
 local EPSILON = 1e-6
+
+local DASH_CANCELLABLE_ACTIONS: { [string]: boolean } = {
+	M1 = true,
+	M2 = true,
+	M2Start = true,
+	Scroll = true,
+	Scroll1 = true,
+	Scroll2 = true,
+}
 
 local _stateByEntityId: { [string]: EntityDefenseState } = {}
 local _defaultParryWindup = DEFAULT_PARRY_WINDUP_SECONDS
@@ -73,6 +84,7 @@ local function getOrCreateState(entity: CombatTypes.Entity): EntityDefenseState
 	local created: EntityDefenseState = {
 		Entity = entity,
 		IFrameEndsAt = 0,
+		DashStartedAt = 0,
 		DashEndsAt = 0,
 		ActiveDash = nil,
 		ParryPhase = "None",
@@ -278,6 +290,7 @@ function DefenseService:AdvanceState(entity: CombatTypes.Entity, now: number?): 
 
 	if entity.CombatState == "Dead" or entity.HP <= 0 then
 		state.ActiveDash = nil
+		state.DashStartedAt = 0
 		state.DashEndsAt = 0
 		state.IFrameEndsAt = 0
 		state.StaggerEndsAt = 0
@@ -298,6 +311,7 @@ function DefenseService:AdvanceState(entity: CombatTypes.Entity, now: number?): 
 	if state.ActiveDash ~= nil and currentTime >= state.DashEndsAt - EPSILON then
 		local finishedDash = state.ActiveDash
 		state.ActiveDash = nil
+		state.DashStartedAt = 0
 		state.DashEndsAt = 0
 		if entity.CombatState == "Dashing" then
 			entity.CombatState = "Idle"
@@ -384,6 +398,83 @@ function DefenseService:IsStaggered(entity: CombatTypes.Entity, now: number?): b
 	return entity.CombatState == "Staggered"
 end
 
+function DefenseService:GetDashCancelRatio(): number
+	return DASH_ATTACK_CANCEL_RATIO
+end
+
+function DefenseService:GetDashProgress(entity: CombatTypes.Entity, now: number?): number?
+	local currentTime = getNow(now)
+	DefenseService:AdvanceState(entity, currentTime)
+	local state = _stateByEntityId[entity.Id]
+	if state == nil or state.ActiveDash == nil or entity.CombatState ~= "Dashing" then
+		return nil
+	end
+	local duration = state.DashEndsAt - state.DashStartedAt
+	if duration <= EPSILON then
+		return 1.0
+	end
+	return math.clamp((currentTime - state.DashStartedAt) / duration, 0, 1)
+end
+
+function DefenseService:GetDashTimeRemaining(entity: CombatTypes.Entity, now: number?): number?
+	local currentTime = getNow(now)
+	DefenseService:AdvanceState(entity, currentTime)
+	local state = _stateByEntityId[entity.Id]
+	if state == nil or state.ActiveDash == nil or entity.CombatState ~= "Dashing" then
+		return nil
+	end
+	return math.max(0, state.DashEndsAt - currentTime)
+end
+
+function DefenseService:CanCancelDashIntoAction(
+	entity: CombatTypes.Entity,
+	actionKind: string?,
+	now: number?
+): boolean
+	if actionKind == nil or not DASH_CANCELLABLE_ACTIONS[actionKind] then
+		return false
+	end
+	local progress = DefenseService:GetDashProgress(entity, now)
+	return progress ~= nil and (progress + EPSILON) >= DASH_ATTACK_CANCEL_RATIO
+end
+
+function DefenseService:CancelDash(
+	entity: CombatTypes.Entity,
+	reason: string?,
+	now: number?
+): boolean
+	local currentTime = getNow(now)
+	local state = _stateByEntityId[entity.Id]
+	if state == nil or state.ActiveDash == nil then
+		if entity.CombatState == "Dashing" then
+			entity.CombatState = "Idle"
+		end
+		return false
+	end
+
+	local finishedDash = state.ActiveDash
+	state.ActiveDash = nil
+	state.DashStartedAt = 0
+	state.DashEndsAt = 0
+	state.IFrameEndsAt = math.min(state.IFrameEndsAt, currentTime)
+	if entity.CombatState == "Dashing" then
+		entity.CombatState = "Idle"
+	end
+
+	entity.Bus.OnDashEnd:Emit(finishedDash)
+	PresentationBus:Emit("DashEnd", {
+		EntityId = entity.Id,
+		DashMode = finishedDash.DashMode,
+		IsBlink = finishedDash.IsBlink,
+		Cancelled = true,
+		CancelReason = reason or "AttackCancel",
+		AnimKey = finishedDash.Presentation.AnimKey,
+		VfxKey = finishedDash.Presentation.VfxKey,
+		SfxKey = finishedDash.Presentation.SfxKey,
+	})
+	return true
+end
+
 function DefenseService:CanPerformAction(
 	entity: CombatTypes.Entity,
 	now: number?,
@@ -399,7 +490,7 @@ function DefenseService:CanPerformAction(
 		return false, if StatusEffectService:HasStatus(entity, "Suspend", currentTime) then "Suspended" else "Stunned"
 	end
 	if
-		(actionKind == "Scroll" or actionKind == "M2")
+		(actionKind == "Scroll" or actionKind == "M2" or actionKind == "M2Start")
 		and StatusEffectService:HasStatus(entity, "Silence", currentTime)
 	then
 		return false, "Silenced"
@@ -408,6 +499,9 @@ function DefenseService:CanPerformAction(
 		return false, "Staggered"
 	end
 	if entity.CombatState == "Dashing" then
+		if DefenseService:CanCancelDashIntoAction(entity, actionKind, currentTime) then
+			return true, nil
+		end
 		return false, "Dashing"
 	end
 
@@ -447,6 +541,7 @@ function DefenseService:ApplyPoiseDamage(
 	if prevPoise > 0 and target.Poise <= 0 then
 		local state = getOrCreateState(target)
 		state.ActiveDash = nil
+		state.DashStartedAt = 0
 		state.DashEndsAt = 0
 		clearParryTimers(state)
 
@@ -574,6 +669,7 @@ function DefenseService:TryDash(
 			entity.CombatState = "Idle"
 		end
 		state.ActiveDash = nil
+		state.DashStartedAt = 0
 		state.DashEndsAt = 0
 
 		entity.Bus.OnDashEnd:Emit(ctx)
@@ -587,6 +683,7 @@ function DefenseService:TryDash(
 		})
 	else
 		state.ActiveDash = ctx
+		state.DashStartedAt = currentTime
 		state.DashEndsAt = currentTime + iframeDuration
 	end
 

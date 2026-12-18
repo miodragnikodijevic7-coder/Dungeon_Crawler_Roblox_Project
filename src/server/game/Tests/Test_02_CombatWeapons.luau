@@ -31,8 +31,10 @@ local AnimationTimingProvider = require(script.Parent.Parent.Combat.AnimationTim
 local CombatController = require(script.Parent.Parent.Combat.CombatController)
 local DamagePipeline = require(script.Parent.Parent.Combat.DamagePipeline)
 local DefenseService = require(script.Parent.Parent.Combat.DefenseService)
-local HitboxService = require(script.Parent.Parent.Combat.HitboxService)
+local _HitboxService = require(script.Parent.Parent.Combat.HitboxService)
 local ManaService = require(script.Parent.Parent.Combat.ManaService)
+local MotionService = require(script.Parent.Parent.Combat.MotionService)
+local StatusEffectService = require(script.Parent.Parent.Combat.StatusEffectService)
 local WeaponComboEngine = require(script.Parent.Parent.Combat.WeaponComboEngine)
 
 local function approxEqual(a: number, b: number, eps: number?): boolean
@@ -849,6 +851,130 @@ local function testDamagePipelineHitboxesScrollsAndCombatAPI(): ()
 	AnimationTimingProvider:Reset()
 end
 
+local function testLateDashCancelAndExplicitFacingLunge(): ()
+	setupCombatEnvironment()
+
+	local player = EntityManager:CreatePlayerEntity({ UserId = 1015 }, {
+		ClassId = ContentIds.Classes.RuneWhisperer,
+		RaceId = ContentIds.Races.Vessel,
+		StarterWeaponId = ContentIds.Weapons.Sword,
+	}, CFrame.new(0, 0, 0))
+	CombatController:RegisterEntity(player)
+
+	local cancelRatio = DefenseService:GetDashCancelRatio()
+	assert(approxEqual(cancelRatio, 0.50), "Default DASH_ATTACK_CANCEL_RATIO must be 0.50")
+
+	local dashDuration = CombatConstants.Dash.IFrameSeconds
+	local t0 = 600.0
+	local dashRes = CombatController:HandleIntent(player, "Dash", { Direction = Vector3.new(0, 0, -1) }, t0)
+	assert(dashRes.Accepted and player.CombatState == "Dashing", "Dash must enter Dashing state")
+
+	-- Early dash (< 50%) must still reject immediate M1 / M2Start (preserving early-dash guard assertions),
+	-- while buffering the latest intent to auto-fire once Tick crosses >= 50%.
+	local earlyTime = t0 + dashDuration * 0.35
+	local earlyM1 = CombatController:HandleIntent(player, "M1", { Direction = Vector3.new(1, 0, 0) }, earlyTime)
+	assert(not earlyM1.Accepted and earlyM1.Reason == "Dashing", "Early dash (<50%) must block immediate M1")
+	local earlyM2Start = CombatController:HandleIntent(player, "M2Start", { Direction = Vector3.new(1, 0, 0) }, earlyTime)
+	assert(not earlyM2Start.Accepted and earlyM2Start.Reason == "Dashing", "Early dash (<50%) must block immediate M2Start")
+	assert(player.CombatState == "Dashing", "Blocked early-dash attack must keep entity in Dashing state")
+
+	-- Replace buffered intent with an M1 aimed +X so Tick >= 50% auto-cancels dash and executes buffered M1.
+	local bufferedDir = Vector3.new(1, 0, 0)
+	local comboBefore = player.ComboStep
+	local bufferedM1 = CombatController:HandleIntent(player, "M1", { Direction = bufferedDir }, t0 + dashDuration * 0.40)
+	assert(not bufferedM1.Accepted and bufferedM1.Reason == "Dashing", "Early dash (<50%) M1 must reject immediately and buffer")
+	-- Tick before 50%: must NOT fire yet.
+	CombatController:Tick(0.016, t0 + dashDuration * 0.45)
+	assert(player.CombatState == "Dashing", "Buffered M1 must not cancel dash before 50%")
+	assert(player.ComboStep == comboBefore, "Buffered M1 must not execute before 50%")
+	-- Tick past 50%: must auto-cancel dash and immediately execute buffered M1.
+	CombatController:Tick(0.016, t0 + dashDuration * 0.52)
+	assert(player.CombatState ~= "Dashing", "Tick past 50% must auto-cancel dash for buffered M1")
+	assert(player.ComboStep == comboBefore + 1, "Tick past 50% must execute buffered M1")
+	assert(player.CFrame.LookVector:Dot(bufferedDir) > 0.99, "Buffered M1 must snap facing to buffered XZ direction")
+
+	-- Clear buffered intent when player parries during dash wait (or becomes stunned/dead).
+	local tBufClear = 602.0
+	player.CombatState = "Idle"
+	player.ComboStep = 0
+	player.LastAttackTime = 0
+	local dashResClear = CombatController:HandleIntent(player, "Dash", { Direction = Vector3.new(0, 0, -1) }, tBufClear)
+	assert(dashResClear.Accepted and player.CombatState == "Dashing", "Dash for buffer-clear test must succeed")
+	local earlyBufM1 = CombatController:HandleIntent(player, "M1", { Direction = Vector3.new(0, 0, 1) }, tBufClear + dashDuration * 0.25)
+	assert(not earlyBufM1.Accepted and earlyBufM1.Reason == "Dashing", "Early M1 must buffer before parry/stun clear")
+	StatusEffectService:ApplyStatus(player, "Stun", 0.5, nil, tBufClear + dashDuration * 0.30)
+	CombatController:Tick(0.016, tBufClear + dashDuration * 0.55)
+	assert(player.ComboStep == 0, "Stunned entity must clear buffered dash intent and not auto-fire M1")
+	StatusEffectService:ClearEntity(player.Id)
+	player.CombatState = "Idle"
+	player.Cooldowns["Dash"] = 0
+
+	-- Late dash (>= 50%) cancels immediately on the same tick into M1 without leaving Dashing stuck
+	local tLate = 603.5
+	local dashResLate = CombatController:HandleIntent(player, "Dash", { Direction = Vector3.new(0, 0, -1) }, tLate)
+	assert(dashResLate.Accepted and player.CombatState == "Dashing", "Late-cancel dash must enter Dashing state")
+	local lateTime = tLate + dashDuration * 0.52
+	local lateM1 = CombatController:HandleIntent(player, "M1", { Direction = Vector3.new(1, 0, 0) }, lateTime)
+	assert(lateM1.Accepted, "Late dash (>=50%) must cancel immediately into M1")
+	assert(player.CombatState ~= "Dashing", "Late-dash M1 cancel must not leave Dashing stuck")
+	assert(player.CFrame.LookVector:Dot(Vector3.new(1, 0, 0)) > 0.99, "Late-dash M1 must snap facing to explicit validated XZ direction")
+
+	-- Late dash (>= 50%) cancels immediately on the same tick into M2Start without leaving Dashing stuck
+	local t1 = 605.0
+	local dashRes2 = CombatController:HandleIntent(player, "Dash", { Direction = Vector3.new(0, 0, -1) }, t1)
+	assert(dashRes2.Accepted and player.CombatState == "Dashing", "Second Dash must enter Dashing state")
+	local lateTime2 = t1 + dashDuration * 0.55
+	local lateM2Start = CombatController:HandleIntent(player, "M2Start", { Direction = Vector3.new(0, 0, 1) }, lateTime2)
+	assert(lateM2Start.Accepted, "Late dash (>=50%) must cancel immediately into M2Start")
+	assert(player.CombatState ~= "Dashing", "Late-dash M2Start cancel must not leave Dashing stuck")
+	assert(player.CFrame.LookVector:Dot(Vector3.new(0, 0, 1)) > 0.99, "Late-dash M2Start must snap facing to explicit validated XZ direction")
+	WeaponComboEngine:CancelCharge(player, "TestCleanup", lateTime2)
+
+	-- Verify live-adapter M1 lunge uses explicit validated XZ facing vector rather than stale root facing
+	local capturedLungeDir: Vector3? = nil
+	local mockMotionAdapter: MotionService.LiveMotionAdapter = {
+		GetCFrame = function(_self: MotionService.LiveMotionAdapter, e: CombatTypes.Entity): CFrame?
+			return e.CFrame
+		end,
+		SafeMove = function(_self: MotionService.LiveMotionAdapter, _e: CombatTypes.Entity, target: CFrame, _opts: CombatTypes.SafeMoveOpts?): (boolean, CFrame)
+			return true, target
+		end,
+		ApplyImpulse = function(_self: MotionService.LiveMotionAdapter, _e: CombatTypes.Entity, _vel: Vector3, _dur: number): boolean
+			return true
+		end,
+		StartLunge = function(
+			_self: MotionService.LiveMotionAdapter,
+			_e: CombatTypes.Entity,
+			dirXZ: Vector3,
+			_dist: number,
+			_dur: number
+		): boolean
+			capturedLungeDir = dirXZ
+			return true
+		end,
+		StartLift = function(_self: MotionService.LiveMotionAdapter, _e: CombatTypes.Entity, _h: number, _d: number): boolean
+			return true
+		end,
+		ReleaseLift = function(_self: MotionService.LiveMotionAdapter, _e: CombatTypes.Entity, _slam: boolean): boolean
+			return false
+		end,
+		ClearEntity = function(_self: MotionService.LiveMotionAdapter, _id: string): () end,
+		OnRoomCleanup = function(_self: MotionService.LiveMotionAdapter): () end,
+	}
+	MotionService:SetLiveAdapter(mockMotionAdapter)
+	player.CFrame = CFrame.new(0, 0, 0) -- facing -Z (stale root facing)
+	player.CombatState = "Idle"
+	local explicitDir = Vector3.new(1, 0, -1).Unit
+	local lungeM1 = CombatController:HandleIntent(player, "M1", { Direction = explicitDir }, t1 + 2.0)
+	assert(lungeM1.Accepted, "Explicit-facing M1 lunge intent must succeed")
+	local expectedStep: CombatTypes.ComboStepDef = (WeaponComboEngine:GetWeaponDef(ContentIds.Weapons.Sword) :: ContentTypes.WeaponDef).ComboSteps[1]
+	MotionService:StepLunge(player, explicitDir, expectedStep.StepImpulse or 20.0, expectedStep.StepDuration or 0.13)
+	assert(capturedLungeDir ~= nil, "StepLunge must invoke StartLunge on live motion adapter")
+	assert((capturedLungeDir :: Vector3):Dot(explicitDir) > 0.999, "M1 lunge must use explicit validated XZ direction, not stale root facing")
+	assert(player.CFrame.LookVector:Dot(explicitDir) > 0.999, "Attacker entity.CFrame must snap to explicit validated XZ direction")
+	MotionService:SetLiveAdapter(nil)
+end
+
 return function(): ()
 	local ok, err = pcall(function()
 		testStarterWeaponsAndAnyClassEquip()
@@ -861,6 +987,7 @@ return function(): ()
 		testDashAndPhaseBlinkMutation()
 		testCleanPassiveDisconnectOnWeaponSwap()
 		testDamagePipelineHitboxesScrollsAndCombatAPI()
+		testLateDashCancelAndExplicitFacingLunge()
 	end)
 
 	resetEnvironment()

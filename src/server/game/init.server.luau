@@ -23,7 +23,11 @@ local EventBus = require(ServerScriptService.Shared.EventBus)
 local Services = require(ServerScriptService.Shared.Services)
 
 local CombatController = require(script.Combat.CombatController)
+local HitboxService = require(script.Combat.HitboxService)
 local WeaponComboEngine = require(script.Combat.WeaponComboEngine)
+
+local LiveHitboxAdapter = require(script.Presentation.LiveHitboxAdapter)
+local WorldBridge = require(script.Presentation.WorldBridge)
 
 local CampfireService = require(script.Systems.CampfireService)
 local ClassService = require(script.Systems.ClassService)
@@ -45,6 +49,10 @@ local _combatApi = CombatController:Init({
 	BindRemote = true,
 	RunBus = runBus,
 })
+
+-- 2b. Register LiveHitboxAdapter into HitboxService & initialize WorldBridge for live 3D gameplay.
+HitboxService:SetLiveAdapter(LiveHitboxAdapter)
+WorldBridge:Init()
 
 -- 3. Bind Build Systems & WeaponComboEngine / EncounterResolver dependencies cleanly.
 CombatController:SetScrollHandler(function(
@@ -139,6 +147,7 @@ gameRemotes.MapAction.OnServerEvent:Connect(function(player: Player, rawAction: 
 
 	if rawAction == "RequestSync" then
 		sendActionFeedback(player, "MapAction", rawAction, true, nil, nil)
+		WorldBridge:PushHudForPlayer(player)
 		return
 	end
 
@@ -276,14 +285,17 @@ end)
 
 -- 8. Connect player join/leave and combat/run simulation tick.
 local function onPlayerAdded(player: Player): ()
-	local ok, _entity, err = RunDirector:HandlePlayerJoin(player)
-	if not ok then
+	local ok, entity, err = RunDirector:HandlePlayerJoin(player)
+	if not ok or entity == nil then
 		warn(string.format("[Game] Failed to join player %s (%d) into run: %s", player.Name, player.UserId, tostring(err)))
 		sendActionFeedback(player, "System", "JoinRun", false, err, nil)
+		return
 	end
+	WorldBridge:AttachPlayer(player, entity)
 end
 
 local function onPlayerRemoving(player: Player): ()
+	WorldBridge:DetachPlayer(player)
 	RunDirector:HandlePlayerLeave(player)
 end
 
@@ -296,4 +308,5 @@ end
 RunService.Heartbeat:Connect(function(dt: number)
 	CombatController:Tick(dt)
 	RunDirector:Tick(dt)
+	WorldBridge:Tick(dt)
 end)

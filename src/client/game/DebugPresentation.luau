@@ -114,6 +114,19 @@ function DebugPresentation:Start(): ()
 	end)
 end
 
+function DebugPresentation:IsRunning(): boolean
+	return _presentationConn ~= nil
+end
+
+function DebugPresentation:Toggle(): boolean
+	if _presentationConn ~= nil then
+		DebugPresentation:Stop()
+		return false
+	end
+	DebugPresentation:Start()
+	return true
+end
+
 function DebugPresentation:Stop(): ()
 	if _presentationConn ~= nil then
 		_presentationConn:Disconnect()

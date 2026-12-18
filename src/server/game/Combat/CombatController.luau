@@ -104,8 +104,12 @@ local function runWithScopedNow(now: number, fn: () -> ()): ()
 	end
 end
 
+type LiveCombatAPI = CombatTypes.CombatAPI & {
+	LaunchProjectile: (self: CombatTypes.CombatAPI, request: HitboxService.ProjectileLaunchRequest) -> boolean,
+}
+
 local function buildCombatAPI(): CombatTypes.CombatAPI
-	local api: CombatTypes.CombatAPI = {
+	local api: LiveCombatAPI = {
 		ApplyDamage = function(_self: CombatTypes.CombatAPI, packet: CombatTypes.DamagePacket): CombatTypes.DamageResult
 			return DamagePipeline:ApplyDamage(packet, getNow(nil))
 		end,
@@ -117,6 +121,16 @@ local function buildCombatAPI(): CombatTypes.CombatAPI
 			origin: CFrame?
 		): { CombatTypes.Entity }
 			return HitboxService:Query(source, spec, origin)
+		end,
+
+		LaunchProjectile = function(
+			_self: CombatTypes.CombatAPI,
+			request: HitboxService.ProjectileLaunchRequest
+		): boolean
+			if not HitboxService:HasLiveAdapter() then
+				return false
+			end
+			return HitboxService:LaunchProjectile(request)
 		end,
 
 		SpendMana = function(_self: CombatTypes.CombatAPI, entity: CombatTypes.Entity, amount: number): boolean
@@ -376,7 +390,12 @@ function CombatController:Init(options: InitOptions?): CombatTypes.CombatAPI
 			if entity == nil then
 				return
 			end
-			CombatController:HandleIntent(entity, rawIntent :: CombatIntentKind, coerceRemotePayload(rawPayload))
+			local coerced = coerceRemotePayload(rawPayload)
+			if coerced ~= nil and HitboxService:HasLiveAdapter() then
+				-- Keep server-authoritative entity CFrame as Origin on live servers while preserving client aim/direction.
+				coerced.Origin = nil
+			end
+			CombatController:HandleIntent(entity, rawIntent :: CombatIntentKind, coerced)
 		end)
 	end
 
@@ -408,6 +427,7 @@ function CombatController:RegisterEntity(entity: CombatTypes.Entity, weaponId: s
 end
 
 function CombatController:UnregisterEntity(entity: CombatTypes.Entity): ()
+	HitboxService:CancelEntityHitboxes(entity.Id)
 	ManaService:UnsubscribeEntity(entity)
 	DefenseService:ClearEntity(entity.Id)
 	WeaponComboEngine:UnequipWeapon(entity)
@@ -460,8 +480,14 @@ function CombatController:HandleIntent(
 	}
 
 	runWithScopedNow(currentTime, function()
+		local targetPosition = if payload ~= nil then payload.TargetPosition else nil
 		if intent == "M1" then
-			local res = WeaponComboEngine:ExecuteM1(entity, if payload ~= nil then payload.Origin else nil, currentTime)
+			local res = WeaponComboEngine:ExecuteM1(
+				entity,
+				if payload ~= nil then payload.Origin else nil,
+				currentTime,
+				targetPosition
+			)
 			result = {
 				Accepted = res.Success,
 				Intent = intent,
@@ -473,7 +499,8 @@ function CombatController:HandleIntent(
 				entity,
 				if payload ~= nil then payload.Origin else nil,
 				currentTime,
-				api
+				api,
+				targetPosition
 			)
 			result = {
 				Accepted = res.Success,
@@ -558,6 +585,7 @@ function CombatController:Reset(): ()
 	ManaService:Reset()
 	DamagePipeline:SetClock(nil)
 	AnimationTimingProvider:Reset()
+	HitboxService:SetLiveAdapter(nil)
 end
 
 return CombatController

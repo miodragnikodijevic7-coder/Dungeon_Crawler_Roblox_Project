@@ -16,6 +16,24 @@ local HITBOX: CombatTypes.HitboxSpec = {
 	IncludeAllies = false,
 }
 
+type LiveProjectileRequest = {
+	Source: CombatTypes.Entity,
+	Spec: CombatTypes.HitboxSpec,
+	Origin: CFrame?,
+	TargetPosition: Vector3?,
+	WindupSeconds: number?,
+	ProjectileId: string?,
+	VfxKey: string?,
+	SfxKey: string?,
+	OnLaunch: (() -> ())?,
+	OnTargetHit: (target: CombatTypes.Entity, hitPosition: Vector3) -> (),
+	OnComplete: ((cancelled: boolean) -> ())?,
+}
+
+type LiveProjectileApi = {
+	LaunchProjectile: ((self: CombatTypes.CombatAPI, request: LiveProjectileRequest) -> boolean)?,
+}
+
 local Aether_ArcaneLance: ContentTypes.ScrollDef = {
 	Id = "Aether_ArcaneLance",
 	PackId = ContentIds.Packs.Base,
@@ -48,9 +66,8 @@ local Aether_ArcaneLance: ContentTypes.ScrollDef = {
 
 		local attackPower = caster.Stats:Get("AttackPower")
 		local damageAmount = (32 + attackPower * 0.5) * ctx.PowerMult
-		local targets = api:QueryHitbox(caster, HITBOX, origin)
 
-		for _, target in ipairs(targets) do
+		local function applyLanceDamage(target: CombatTypes.Entity): ()
 			if target ~= caster and target.CombatState ~= "Dead" and target.HP > 0 then
 				local packet: CombatTypes.DamagePacket = {
 					Source = caster,
@@ -75,6 +92,33 @@ local Aether_ArcaneLance: ContentTypes.ScrollDef = {
 				}
 				api:ApplyDamage(packet)
 			end
+		end
+
+		-- Optional live-adapter seam: launches a physical Y-ignored auto-pitch projectile on live servers;
+		-- falls straight through to the synchronous pure-math query when headless / BackendTestHarness.
+		local maybeLiveApi = (api :: unknown) :: LiveProjectileApi
+		if maybeLiveApi.LaunchProjectile ~= nil then
+			local launched = maybeLiveApi.LaunchProjectile(api, {
+				Source = caster,
+				Spec = HITBOX,
+				Origin = origin,
+				TargetPosition = ctx.TargetPosition,
+				ProjectileId = ctx.ScrollId,
+				VfxKey = ctx.Presentation.VfxKey,
+				SfxKey = ctx.Presentation.SfxKey,
+				OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3)
+					applyLanceDamage(target)
+				end,
+			})
+			if launched then
+				return
+			end
+		end
+
+		local targets = api:QueryHitbox(caster, HITBOX, origin)
+
+		for _, target in ipairs(targets) do
+			applyLanceDamage(target)
 		end
 	end,
 }

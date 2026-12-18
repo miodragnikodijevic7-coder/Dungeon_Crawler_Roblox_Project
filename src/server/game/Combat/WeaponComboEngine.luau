@@ -207,6 +207,7 @@ function WeaponComboEngine:GetBoundHandleCount(entityOrId: CombatTypes.Entity | 
 end
 
 function WeaponComboEngine:UnequipWeapon(entity: CombatTypes.Entity): ()
+	HitboxService:CancelEntityHitboxes(entity.Id)
 	disconnectEntityWeaponHandles(entity.Id)
 	entity.Equipped.WeaponId = nil
 	entity.ComboStep = 0
@@ -226,7 +227,8 @@ function WeaponComboEngine:EquipWeapon(
 		return false, "ClassNotAllowed"
 	end
 
-	-- Always disconnect previous weapon's passive hooks before binding the new weapon.
+	-- Always cancel active live hitboxes and disconnect previous weapon's passive hooks before binding the new weapon.
+	HitboxService:CancelEntityHitboxes(entity.Id)
 	disconnectEntityWeaponHandles(entity.Id)
 
 	entity.Equipped.WeaponId = weaponDef.Id
@@ -257,6 +259,7 @@ end
 
 function WeaponComboEngine:CleanupEntity(entityOrId: CombatTypes.Entity | string): ()
 	local entityId = if typeof(entityOrId) == "string" then entityOrId else entityOrId.Id
+	HitboxService:CancelEntityHitboxes(entityId)
 	disconnectEntityWeaponHandles(entityId)
 end
 
@@ -276,7 +279,8 @@ end
 function WeaponComboEngine:ExecuteM1(
 	entity: CombatTypes.Entity,
 	origin: CFrame?,
-	now: number?
+	now: number?,
+	targetPosition: Vector3?
 ): M1Result
 	local currentTime = getNow(now)
 	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime)
@@ -284,6 +288,21 @@ function WeaponComboEngine:ExecuteM1(
 		return {
 			Success = false,
 			Reason = blockReason,
+			IsCritical = false,
+			ComboStepExecuted = 0,
+			NextComboStep = entity.ComboStep,
+			Context = nil,
+			TargetsHit = {},
+			DamageResults = {},
+			Timing = nil,
+		}
+	end
+
+	local isLiveMode = HitboxService:HasLiveAdapter()
+	if isLiveMode and (entity.CombatState == "Attacking" or entity.CombatState == "Casting") then
+		return {
+			Success = false,
+			Reason = "Busy",
 			IsCritical = false,
 			ComboStepExecuted = 0,
 			NextComboStep = entity.ComboStep,
@@ -478,44 +497,130 @@ function WeaponComboEngine:ExecuteM1(
 	local targetsHit: { CombatTypes.Entity } = {}
 	local damageResults: { CombatTypes.DamageResult } = {}
 
+	local function applyM1Hit(target: CombatTypes.Entity, hitTime: number?): ()
+		local packetTags = cloneTags(ctx.Tags)
+		local explicitNoManaGain = packetTags["NoManaGain"] == true
+		local customManaGain = stepDef.ManaGain
+		if customManaGain ~= nil then
+			-- Suppress baseline ManaService GainOnHit so weapons with ManaGain < GainOnHit
+			-- are never over-granted, then grant stepDef.ManaGain explicitly on result.Applied.
+			packetTags["NoManaGain"] = true
+			if not explicitNoManaGain and customManaGain > 0 then
+				packetTags["CustomStepManaGain"] = true
+			end
+		end
+
+		local packet: CombatTypes.DamagePacket = {
+			Source = entity,
+			Target = target,
+			Amount = damageAmount,
+			DamageType = damageType,
+			PoiseDamage = poiseDamage,
+			IsCritical = isCritical,
+			CanParry = true,
+			IgnoreShield = false,
+			Cancelled = false,
+			ActionKind = if isCritical then "Critical" else "M1",
+			SourceId = weapon.Id,
+			Presentation = clonePresentation(ctx.Presentation),
+			Tags = packetTags,
+		}
+
+		local result = DamagePipeline:ApplyDamage(packet, hitTime)
+		table.insert(targetsHit, target)
+		table.insert(damageResults, result)
+
+		if result.Applied and customManaGain ~= nil and not explicitNoManaGain and customManaGain > 0 then
+			ManaService:AddMana(entity, customManaGain)
+		end
+	end
+
+	if isLiveMode then
+		local critEmitted = false
+		local function emitCriticalOnce(): ()
+			if isCritical and not critEmitted then
+				critEmitted = true
+				entity.Bus.OnCritical:Emit(ctx)
+			end
+		end
+
+		if hitbox.Shape == "Projectile" then
+			local projId = string.format("%s_%s", weapon.Id, if isCritical then "Crit" else ("M1_" .. tostring(nextStep)))
+			for passIndex = 1, totalPasses do
+				local isPrimaryPass = passIndex == 1
+				local passWindup = ctx.WindupSeconds + (passIndex - 1) * 0.08
+				HitboxService:LaunchProjectile({
+					Source = entity,
+					Spec = hitbox,
+					Origin = origin,
+					TargetPosition = targetPosition,
+					WindupSeconds = passWindup,
+					ProjectileId = projId,
+					VfxKey = ctx.Presentation.VfxKey,
+					SfxKey = ctx.Presentation.SfxKey,
+					OnLaunch = if isPrimaryPass
+						then function(): ()
+							emitCriticalOnce()
+							task.delay(math.max(0.02, timing.ActiveSeconds), function()
+								if entity.CombatState == "Attacking" then
+									entity.CombatState = "Idle"
+								end
+							end)
+						end
+						else nil,
+					OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3): ()
+						applyM1Hit(target, nil)
+					end,
+					OnComplete = if isPrimaryPass
+						then function(cancelled: boolean): ()
+							if cancelled and entity.CombatState == "Attacking" then
+								entity.CombatState = "Idle"
+							end
+						end
+						else nil,
+				})
+			end
+		else
+			HitboxService:ExecuteMeleeWindow({
+				Source = entity,
+				Spec = hitbox,
+				Origin = origin,
+				WindupSeconds = ctx.WindupSeconds,
+				ActiveSeconds = timing.ActiveSeconds,
+				RecoverySeconds = timing.RecoverySeconds,
+				ActionKind = if isCritical then "Critical" else "M1",
+				WeaponId = weapon.Id,
+				Presentation = ctx.Presentation,
+				TotalPasses = totalPasses,
+				OnActiveStart = emitCriticalOnce,
+				OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3): ()
+					applyM1Hit(target, nil)
+				end,
+				OnComplete = function(_cancelled: boolean): ()
+					if entity.CombatState == "Attacking" then
+						entity.CombatState = "Idle"
+					end
+				end,
+			})
+		end
+
+		return {
+			Success = true,
+			Reason = nil,
+			IsCritical = isCritical,
+			ComboStepExecuted = nextStep,
+			NextComboStep = entity.ComboStep,
+			Context = ctx,
+			TargetsHit = targetsHit,
+			DamageResults = damageResults,
+			Timing = timing,
+		}
+	end
+
 	for _ = 1, totalPasses do
 		local foundTargets = HitboxService:Query(entity, hitbox, origin)
 		for _, target in ipairs(foundTargets) do
-			local packetTags = cloneTags(ctx.Tags)
-			local explicitNoManaGain = packetTags["NoManaGain"] == true
-			local customManaGain = stepDef.ManaGain
-			if customManaGain ~= nil then
-				-- Suppress baseline ManaService GainOnHit so weapons with ManaGain < GainOnHit
-				-- are never over-granted, then grant stepDef.ManaGain explicitly on result.Applied.
-				packetTags["NoManaGain"] = true
-				if not explicitNoManaGain and customManaGain > 0 then
-					packetTags["CustomStepManaGain"] = true
-				end
-			end
-
-			local packet: CombatTypes.DamagePacket = {
-				Source = entity,
-				Target = target,
-				Amount = damageAmount,
-				DamageType = damageType,
-				PoiseDamage = poiseDamage,
-				IsCritical = isCritical,
-				CanParry = true,
-				IgnoreShield = false,
-				Cancelled = false,
-				ActionKind = if isCritical then "Critical" else "M1",
-				SourceId = weapon.Id,
-				Presentation = clonePresentation(ctx.Presentation),
-				Tags = packetTags,
-			}
-
-			local result = DamagePipeline:ApplyDamage(packet, currentTime)
-			table.insert(targetsHit, target)
-			table.insert(damageResults, result)
-
-			if result.Applied and customManaGain ~= nil and not explicitNoManaGain and customManaGain > 0 then
-				ManaService:AddMana(entity, customManaGain)
-			end
+			applyM1Hit(target, currentTime)
 		end
 	end
 
@@ -540,11 +645,39 @@ function WeaponComboEngine:ExecuteM1(
 	}
 end
 
+type CapturedM2Query = {
+	Spec: CombatTypes.HitboxSpec,
+	Origin: CFrame?,
+	Packets: { CombatTypes.DamagePacket },
+}
+
+local function clonePacketForTarget(
+	template: CombatTypes.DamagePacket,
+	target: CombatTypes.Entity
+): CombatTypes.DamagePacket
+	return {
+		Source = template.Source,
+		Target = target,
+		Amount = template.Amount,
+		DamageType = template.DamageType,
+		PoiseDamage = template.PoiseDamage,
+		IsCritical = template.IsCritical,
+		CanParry = template.CanParry,
+		IgnoreShield = template.IgnoreShield,
+		Cancelled = template.Cancelled,
+		ActionKind = template.ActionKind,
+		SourceId = template.SourceId,
+		Presentation = clonePresentation(template.Presentation),
+		Tags = cloneTags(template.Tags),
+	}
+end
+
 function WeaponComboEngine:ExecuteM2(
 	entity: CombatTypes.Entity,
 	origin: CFrame?,
 	now: number?,
-	api: CombatTypes.CombatAPI?
+	api: CombatTypes.CombatAPI?,
+	targetPosition: Vector3?
 ): M2Result
 	local currentTime = getNow(now)
 	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime)
@@ -552,6 +685,18 @@ function WeaponComboEngine:ExecuteM2(
 		return {
 			Success = false,
 			Reason = blockReason,
+			Context = nil,
+			TargetsHit = {},
+			DamageResults = {},
+			Timing = nil,
+		}
+	end
+
+	local isLiveMode = HitboxService:HasLiveAdapter()
+	if isLiveMode and (entity.CombatState == "Attacking" or entity.CombatState == "Casting") then
+		return {
+			Success = false,
+			Reason = "Busy",
 			Context = nil,
 			TargetsHit = {},
 			DamageResults = {},
@@ -643,6 +788,330 @@ function WeaponComboEngine:ExecuteM2(
 
 	local targetsHit: { CombatTypes.Entity } = {}
 	local damageResults: { CombatTypes.DamageResult } = {}
+	local lungeDisplacement: Vector3? = nil
+
+	if isLiveMode then
+		local launchedAsync = false
+
+		if weapon.OnM2Cast ~= nil then
+			local combatApi: CombatTypes.CombatAPI = if api ~= nil then api else Services:GetCombatAPI()
+			local sentinel = ({
+				Id = "__LiveCaptureSentinel",
+				Kind = "Monster",
+				Team = "Enemies",
+				HP = 100,
+				MaxHP = 100,
+				Shield = 0,
+				Mana = 0,
+				MaxMana = 0,
+				Poise = 100,
+				MaxPoise = 100,
+				CFrame = entity.CFrame,
+				CombatState = "Idle",
+				Tags = {},
+			} :: unknown) :: CombatTypes.Entity
+
+			local capturedQueries: { CapturedM2Query } = {}
+			local currentCapture: CapturedM2Query? = nil
+
+			local captureApi: CombatTypes.CombatAPI = {
+				ApplyDamage = function(
+					_self: CombatTypes.CombatAPI,
+					packet: CombatTypes.DamagePacket
+				): CombatTypes.DamageResult
+					if packet.Target == sentinel and currentCapture ~= nil then
+						table.insert(currentCapture.Packets, clonePacketForTarget(packet, sentinel))
+						return {
+							Applied = false,
+							FinalDamage = 0,
+							ShieldAbsorbed = 0,
+							HpDamage = 0,
+							ShieldBroken = false,
+							WasParried = false,
+							WasDodged = false,
+							TargetKilled = false,
+						}
+					end
+					return combatApi:ApplyDamage(packet)
+				end,
+				QueryHitbox = function(
+					_self: CombatTypes.CombatAPI,
+					source: CombatTypes.Entity,
+					spec: CombatTypes.HitboxSpec,
+					queryOrigin: CFrame?
+				): { CombatTypes.Entity }
+					if spec.Shape == "Sphere" then
+						return combatApi:QueryHitbox(source, spec, queryOrigin)
+					end
+					local entry: CapturedM2Query = {
+						Spec = cloneHitboxSpec(spec),
+						Origin = queryOrigin,
+						Packets = {},
+					}
+					table.insert(capturedQueries, entry)
+					currentCapture = entry
+					return { sentinel }
+				end,
+				SpendMana = function(_self: CombatTypes.CombatAPI, e: CombatTypes.Entity, amount: number): boolean
+					return combatApi:SpendMana(e, amount)
+				end,
+				AddMana = function(_self: CombatTypes.CombatAPI, e: CombatTypes.Entity, amount: number): number
+					return combatApi:AddMana(e, amount)
+				end,
+				AddShield = function(
+					_self: CombatTypes.CombatAPI,
+					e: CombatTypes.Entity,
+					amount: number,
+					duration: number?
+				): number
+					return combatApi:AddShield(e, amount, duration)
+				end,
+				Heal = function(_self: CombatTypes.CombatAPI, e: CombatTypes.Entity, amount: number): (number, number)
+					return combatApi:Heal(e, amount)
+				end,
+				SetCooldownReduction = function(_self: CombatTypes.CombatAPI, e: CombatTypes.Entity, val: number): ()
+					combatApi:SetCooldownReduction(e, val)
+				end,
+				TrimCooldowns = function(
+					_self: CombatTypes.CombatAPI,
+					e: CombatTypes.Entity,
+					prefix: string?,
+					seconds: number
+				): ()
+					combatApi:TrimCooldowns(e, prefix, seconds)
+				end,
+				ApplyTempStatMod = function(
+					_self: CombatTypes.CombatAPI,
+					e: CombatTypes.Entity,
+					mod: CombatTypes.TempStatModSpec
+				): string
+					return combatApi:ApplyTempStatMod(e, mod)
+				end,
+			}
+
+			local beforePos = entity.CFrame.Position
+			weapon.OnM2Cast(ctx, captureApi)
+			local delta = entity.CFrame.Position - beforePos
+			if delta.Magnitude > 0.1 then
+				lungeDisplacement = delta
+			end
+
+			local projEntries: { CapturedM2Query } = {}
+			local meleeSpec: CombatTypes.HitboxSpec? = nil
+			local meleeOrigin: CFrame? = nil
+			local mergedMeleePackets: { CombatTypes.DamagePacket } = {}
+
+			for _, entry in ipairs(capturedQueries) do
+				if #entry.Packets > 0 then
+					if entry.Spec.Shape == "Projectile" then
+						table.insert(projEntries, entry)
+					else
+						if meleeSpec == nil then
+							meleeSpec = entry.Spec
+							meleeOrigin = entry.Origin
+						end
+						for _, pkt in ipairs(entry.Packets) do
+							table.insert(mergedMeleePackets, pkt)
+						end
+					end
+				end
+			end
+
+			for index, projEntry in ipairs(projEntries) do
+				launchedAsync = true
+				local isPrimary = index == 1
+				local projPackets = projEntry.Packets
+				HitboxService:LaunchProjectile({
+					Source = entity,
+					Spec = projEntry.Spec,
+					Origin = projEntry.Origin or origin,
+					TargetPosition = targetPosition,
+					WindupSeconds = ctx.WindupSeconds + (index - 1) * 0.12,
+					ProjectileId = weapon.Id .. "_M2",
+					VfxKey = ctx.Presentation.VfxKey,
+					SfxKey = ctx.Presentation.SfxKey,
+					OnLaunch = if isPrimary
+						then function(): ()
+							task.delay(math.max(0.02, timing.ActiveSeconds), function()
+								if entity.CombatState == "Casting" then
+									entity.CombatState = "Idle"
+								end
+							end)
+						end
+						else nil,
+					OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3): ()
+						for _, template in ipairs(projPackets) do
+							local res = DamagePipeline:ApplyDamage(clonePacketForTarget(template, target), nil)
+							table.insert(targetsHit, target)
+							table.insert(damageResults, res)
+						end
+					end,
+					OnComplete = if isPrimary
+						then function(cancelled: boolean): ()
+							if cancelled and entity.CombatState == "Casting" then
+								entity.CombatState = "Idle"
+							end
+						end
+						else nil,
+				})
+			end
+
+			if meleeSpec ~= nil and #mergedMeleePackets > 0 then
+				launchedAsync = true
+				HitboxService:ExecuteMeleeWindow({
+					Source = entity,
+					Spec = meleeSpec,
+					Origin = meleeOrigin or origin,
+					WindupSeconds = ctx.WindupSeconds,
+					ActiveSeconds = timing.ActiveSeconds,
+					RecoverySeconds = timing.RecoverySeconds,
+					ActionKind = "M2",
+					WeaponId = weapon.Id,
+					Presentation = ctx.Presentation,
+					TotalPasses = 1,
+					OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3): ()
+						for _, template in ipairs(mergedMeleePackets) do
+							local res = DamagePipeline:ApplyDamage(clonePacketForTarget(template, target), nil)
+							table.insert(targetsHit, target)
+							table.insert(damageResults, res)
+						end
+					end,
+					OnComplete = function(_cancelled: boolean): ()
+						if entity.CombatState == "Casting" then
+							entity.CombatState = "Idle"
+						end
+					end,
+				})
+			end
+		else
+			local hitbox = ctx.Hitbox or weapon.M2Hitbox
+			local attackPower = math.max(0, entity.Stats:Get("AttackPower", currentTime))
+			local attackScale = attackPower / CombatConstants.Defaults.AttackPower
+			local damageAmount = weapon.BaseDamage * attackScale * ctx.DamageMult
+			local poiseDamage = if ctx.PoiseDamage ~= nil then ctx.PoiseDamage else 25
+			local damageType = resolveWeaponDamageType(weapon)
+			local totalPasses = 1 + math.max(0, math.floor(ctx.ExtraHits))
+
+			local function applyDefaultM2Hit(target: CombatTypes.Entity, hitTime: number?): ()
+				local m2Tags = cloneTags(ctx.Tags)
+				m2Tags["NoManaGain"] = true
+				local packet: CombatTypes.DamagePacket = {
+					Source = entity,
+					Target = target,
+					Amount = damageAmount,
+					DamageType = damageType,
+					PoiseDamage = poiseDamage,
+					IsCritical = ctx.IsCritical == true,
+					CanParry = true,
+					IgnoreShield = false,
+					Cancelled = false,
+					ActionKind = "M2",
+					SourceId = weapon.Id,
+					Presentation = clonePresentation(ctx.Presentation),
+					Tags = m2Tags,
+				}
+				local result = DamagePipeline:ApplyDamage(packet, hitTime)
+				table.insert(targetsHit, target)
+				table.insert(damageResults, result)
+			end
+
+			if hitbox.Shape == "Projectile" then
+				launchedAsync = true
+				for passIndex = 1, totalPasses do
+					local isPrimary = passIndex == 1
+					HitboxService:LaunchProjectile({
+						Source = entity,
+						Spec = hitbox,
+						Origin = origin,
+						TargetPosition = targetPosition,
+						WindupSeconds = ctx.WindupSeconds + (passIndex - 1) * 0.12,
+						ProjectileId = weapon.Id .. "_M2",
+						VfxKey = ctx.Presentation.VfxKey,
+						SfxKey = ctx.Presentation.SfxKey,
+						OnLaunch = if isPrimary
+							then function(): ()
+								task.delay(math.max(0.02, timing.ActiveSeconds), function()
+									if entity.CombatState == "Casting" then
+										entity.CombatState = "Idle"
+									end
+								end)
+							end
+							else nil,
+						OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3): ()
+							applyDefaultM2Hit(target, nil)
+						end,
+						OnComplete = if isPrimary
+							then function(cancelled: boolean): ()
+								if cancelled and entity.CombatState == "Casting" then
+									entity.CombatState = "Idle"
+								end
+							end
+							else nil,
+					})
+				end
+			elseif hitbox.Shape == "Sphere" then
+				for _ = 1, totalPasses do
+					local foundTargets = HitboxService:Query(entity, hitbox, origin)
+					for _, target in ipairs(foundTargets) do
+						applyDefaultM2Hit(target, currentTime)
+					end
+				end
+			else
+				launchedAsync = true
+				HitboxService:ExecuteMeleeWindow({
+					Source = entity,
+					Spec = hitbox,
+					Origin = origin,
+					WindupSeconds = ctx.WindupSeconds,
+					ActiveSeconds = timing.ActiveSeconds,
+					RecoverySeconds = timing.RecoverySeconds,
+					ActionKind = "M2",
+					WeaponId = weapon.Id,
+					Presentation = ctx.Presentation,
+					TotalPasses = totalPasses,
+					OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3): ()
+						applyDefaultM2Hit(target, nil)
+					end,
+					OnComplete = function(_cancelled: boolean): ()
+						if entity.CombatState == "Casting" then
+							entity.CombatState = "Idle"
+						end
+					end,
+				})
+			end
+		end
+
+		entity.Bus.OnM2Cast:Emit(ctx)
+
+		PresentationBus:Emit("WeaponM2", {
+			EntityId = entity.Id,
+			WeaponId = weapon.Id,
+			ManaCost = ctx.ManaCost,
+			Cooldown = effectiveCooldown,
+			AttackSpeed = attackSpeed,
+			WindupSeconds = ctx.WindupSeconds,
+			ActiveSeconds = timing.ActiveSeconds,
+			RecoverySeconds = timing.RecoverySeconds,
+			TotalSeconds = ctx.WindupSeconds + timing.ActiveSeconds + timing.RecoverySeconds,
+			LungeDisplacement = lungeDisplacement,
+			AnimKey = ctx.Presentation.AnimKey,
+			VfxKey = ctx.Presentation.VfxKey,
+			SfxKey = ctx.Presentation.SfxKey,
+		})
+
+		if not launchedAsync and entity.CombatState == "Casting" then
+			entity.CombatState = "Idle"
+		end
+
+		return {
+			Success = true,
+			Reason = nil,
+			Context = ctx,
+			TargetsHit = targetsHit,
+			DamageResults = damageResults,
+			Timing = timing,
+		}
+	end
 
 	if weapon.OnM2Cast ~= nil then
 		local combatApi: CombatTypes.CombatAPI = if api ~= nil then api else Services:GetCombatAPI()

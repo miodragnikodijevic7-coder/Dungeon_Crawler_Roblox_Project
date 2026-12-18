@@ -17,6 +17,44 @@ type CandidateHit = {
 	Distance: number,
 }
 
+export type MeleeWindowRequest = {
+	Source: CombatTypes.Entity,
+	Spec: CombatTypes.HitboxSpec,
+	Origin: CFrame?,
+	WindupSeconds: number,
+	ActiveSeconds: number,
+	RecoverySeconds: number,
+	ActionKind: string,
+	WeaponId: string?,
+	Presentation: CombatTypes.PresentationKeys?,
+	TotalPasses: number?,
+	OnActiveStart: (() -> ())?,
+	OnTargetHit: (target: CombatTypes.Entity, hitPosition: Vector3) -> (),
+	OnComplete: ((cancelled: boolean) -> ())?,
+}
+
+export type ProjectileLaunchRequest = {
+	Source: CombatTypes.Entity,
+	Spec: CombatTypes.HitboxSpec,
+	Origin: CFrame?,
+	TargetPosition: Vector3?,
+	WindupSeconds: number?,
+	ProjectileId: string?,
+	VfxKey: string?,
+	SfxKey: string?,
+	OnLaunch: (() -> ())?,
+	OnTargetHit: (target: CombatTypes.Entity, hitPosition: Vector3) -> (),
+	OnComplete: ((cancelled: boolean) -> ())?,
+}
+
+export type LiveAdapter = {
+	ExecuteMeleeWindow: (self: LiveAdapter, request: MeleeWindowRequest) -> boolean,
+	LaunchProjectile: (self: LiveAdapter, request: ProjectileLaunchRequest) -> boolean,
+	CancelEntityHitboxes: (self: LiveAdapter, entityId: string) -> (),
+}
+
+local _liveAdapter: LiveAdapter? = nil
+
 local function isLiving(entity: CombatTypes.Entity): boolean
 	return entity.CombatState ~= "Dead" and entity.HP > 0
 end
@@ -160,6 +198,55 @@ function HitboxService:Query(
 	end
 
 	return results
+end
+
+function HitboxService:SetLiveAdapter(adapter: LiveAdapter?): ()
+	_liveAdapter = adapter
+end
+
+function HitboxService:GetLiveAdapter(): LiveAdapter?
+	return _liveAdapter
+end
+
+function HitboxService:HasLiveAdapter(): boolean
+	return _liveAdapter ~= nil
+end
+
+function HitboxService:ExecuteMeleeWindow(request: MeleeWindowRequest): boolean
+	if _liveAdapter ~= nil then
+		return _liveAdapter:ExecuteMeleeWindow(request)
+	end
+
+	-- Headless / Edit Mode synchronous fallback (100% pure-math).
+	if request.OnActiveStart ~= nil then
+		request.OnActiveStart()
+	end
+	local totalPasses = math.max(1, math.floor(request.TotalPasses or 1))
+	for _ = 1, totalPasses do
+		local found = HitboxService:Query(request.Source, request.Spec, request.Origin)
+		for _, target in ipairs(found) do
+			request.OnTargetHit(target, target.CFrame.Position)
+		end
+	end
+	if request.OnComplete ~= nil then
+		request.OnComplete(false)
+	end
+	return false
+end
+
+function HitboxService:LaunchProjectile(request: ProjectileLaunchRequest): boolean
+	if _liveAdapter ~= nil then
+		return _liveAdapter:LaunchProjectile(request)
+	end
+
+	-- No live adapter registered: caller falls through to synchronous pure-math Query.
+	return false
+end
+
+function HitboxService:CancelEntityHitboxes(entityId: string): ()
+	if _liveAdapter ~= nil then
+		_liveAdapter:CancelEntityHitboxes(entityId)
+	end
 end
 
 return HitboxService

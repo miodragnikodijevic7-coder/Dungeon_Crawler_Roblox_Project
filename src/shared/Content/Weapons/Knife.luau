@@ -146,6 +146,64 @@ local Knife: ContentTypes.WeaponDef = {
 		VfxKey = "Knife_Lunge_Trail",
 		SfxKey = "Knife_Lunge",
 	},
+	ChargeM2 = {
+		MaxChargeSeconds = 0.7,
+		InterruptPolicy = "AnyHit",
+		AllowDashCancel = true,
+		MoveSpeedMultiplier = 0.75,
+		Tiers = { 0.5, 1.0 },
+		DamageMultMin = 1.0,
+		DamageMultMax = 1.65,
+		PoiseMultMin = 1.0,
+		PoiseMultMax = 1.5,
+		ChargeAnimKey = "Knife_M2_Charge",
+		ReleaseAnimKey = "Knife_M2_LungeStep",
+		ChargeColorStart = Color3.fromRGB(165, 195, 225),
+		ChargeColorMax = Color3.fromRGB(185, 118, 255),
+		ChargeVfxStyle = "Knife_Charge",
+	},
+	OnM2Release = function(ctx: CombatTypes.AbilityContext, chargeRatio: number, _tierIndex: number): ()
+		local source = ctx.Source
+		local startCFrame = ctx:GetCFrame(source)
+		local look = startCFrame.LookVector
+		local direction = if look.Magnitude > 1e-4 then look.Unit else Vector3.new(0, 0, -1)
+		local isBackstep = source.Tags["Backstep"] == true
+		local hitbox: CombatTypes.HitboxSpec = {
+			Shape = "Capsule",
+			Range = M2_STEP_DISTANCE,
+			Radius = 2.0,
+		}
+
+		local attackPower = math.max(0, source.Stats:Get("AttackPower"))
+		local attackScale = attackPower / CombatConstants.Defaults.AttackPower
+		local damageAmount = BASE_DAMAGE * attackScale * ctx.PowerMult
+		local clampedRatio = math.clamp(chargeRatio, 0, 1)
+		local poiseDamage = M2_POISE_DAMAGE * (1.0 + 0.5 * clampedRatio)
+		local targets = ctx:QueryHitbox(hitbox, startCFrame)
+
+		for _, target in ipairs(targets) do
+			ctx:DealDamage(target, {
+				Amount = damageAmount,
+				DamageType = "Physical",
+				PoiseDamage = poiseDamage,
+				IsCritical = false,
+				CanParry = true,
+				IgnoreShield = false,
+				ActionKind = "M2",
+				SourceId = ContentIds.Weapons.Knife,
+				Tags = {
+					LungeStep = true,
+					NoManaGain = true,
+					Backstep = isBackstep,
+				},
+			})
+		end
+
+		local impulseDuration = 0.16
+		local impulseSpeed = M2_STEP_DISTANCE / impulseDuration
+		local lungeDir = if isBackstep then -direction else direction
+		ctx:ApplyImpulse(source, lungeDir * impulseSpeed, impulseDuration)
+	end,
 	OnM2Cast = function(context: CombatTypes.ActionContext, api: CombatTypes.CombatAPI): ()
 		local source = context.Source
 		local startCFrame = source.CFrame

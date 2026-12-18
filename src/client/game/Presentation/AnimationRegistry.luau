@@ -68,6 +68,8 @@ local COMBAT_TRACKS: { [string]: CombatAnimEntry } = {
 	Sword_M1_2 = makeTrack(Enum.AnimationPriority.Action2, 0.06),
 	Sword_M1_3 = makeTrack(Enum.AnimationPriority.Action2, 0.06),
 	Sword_Crit_Shatter = makeTrack(Enum.AnimationPriority.Action3, 0.06),
+	Sword_M2_Charge = makeTrack(Enum.AnimationPriority.Action3, 0.10, true),
+	Sword_M2_Release = makeTrack(Enum.AnimationPriority.Action3, 0.06, false),
 	Sword_M2_GuardBreak = makeTrack(Enum.AnimationPriority.Action3, 0.08),
 
 	-- Staff
@@ -76,6 +78,8 @@ local COMBAT_TRACKS: { [string]: CombatAnimEntry } = {
 	Staff_M1_2 = makeTrack(Enum.AnimationPriority.Action2, 0.06),
 	Staff_M1_3 = makeTrack(Enum.AnimationPriority.Action2, 0.06),
 	Staff_Crit_AetherLance = makeTrack(Enum.AnimationPriority.Action3, 0.06),
+	Staff_M2_Charge = makeTrack(Enum.AnimationPriority.Action3, 0.10, true),
+	Staff_M2_Release = makeTrack(Enum.AnimationPriority.Action3, 0.06, false),
 	Staff_M2_AetherOrb = makeTrack(Enum.AnimationPriority.Action3, 0.08),
 
 	-- Knife
@@ -86,6 +90,8 @@ local COMBAT_TRACKS: { [string]: CombatAnimEntry } = {
 	Knife_M1_4 = makeTrack(Enum.AnimationPriority.Action2, 0.04),
 	Knife_M1_5 = makeTrack(Enum.AnimationPriority.Action2, 0.04),
 	Knife_Crit_Eviscerate = makeTrack(Enum.AnimationPriority.Action3, 0.05),
+	Knife_M2_Charge = makeTrack(Enum.AnimationPriority.Action3, 0.08, true),
+	Knife_M2_Release = makeTrack(Enum.AnimationPriority.Action3, 0.05, false),
 	Knife_M2_LungeStep = makeTrack(Enum.AnimationPriority.Action3, 0.05),
 
 	-- Defense & States

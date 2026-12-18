@@ -13,16 +13,43 @@ local Workspace = game:GetService("Workspace")
 
 local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
 
+type ArcSegment = {
+	Part: Part,
+	LocalOffset: CFrame,
+}
+
 type LocalProjectile = {
 	Id: string,
 	Part: Part,
+	Parts: { Part },
+	BaseTransparencies: { number },
+	ArcSegments: { ArcSegment },
+	Trails: { Trail },
+	Light: PointLight?,
+	BaseLightBrightness: number,
 	Direction: Vector3,
 	Speed: number,
 	Range: number,
 	Traveled: number,
+	Elapsed: number,
+	LifetimeSeconds: number?,
+	FadeStartSeconds: number?,
+	VisualStyle: string?,
 	Color: Color3,
 	Radius: number,
 	Finished: boolean,
+}
+
+type ActiveChargeVfx = {
+	EntityId: string,
+	IsLocal: boolean,
+	StartedAt: number,
+	MaxChargeSeconds: number,
+	ColorStart: Color3,
+	ColorMax: Color3,
+	Highlights: { Highlight },
+	GaugeAnchor: Part?,
+	GaugeFill: Frame?,
 }
 
 type ActiveBeam = {
@@ -41,6 +68,9 @@ type ActiveBeam = {
 
 local VFX_FOLDER_NAME = "CombatVfx"
 local EQUIPPED_WEAPON_NAME = "EquippedWeapon"
+local EQUIPPED_WEAPON_L_NAME = "EquippedWeapon_L"
+local DEFAULT_CHARGE_COLOR_START = Color3.fromRGB(190, 220, 255)
+local DEFAULT_CHARGE_COLOR_MAX = Color3.fromRGB(255, 204, 86)
 
 local DAMAGE_TYPE_COLORS: { [string]: Color3 } = {
 	Fire = Color3.fromRGB(255, 110, 38),
@@ -59,10 +89,11 @@ local _running = false
 local _presentationConn: RBXScriptConnection? = nil
 local _renderConn: RBXScriptConnection? = nil
 local _vfxFolder: Folder? = nil
-local _trailTokensByEntityId: { [string]: number } = {}
+local _trailTokensByKey: { [string]: number } = {}
 local _trailSeq = 0
 local _activeProjectiles: { [string]: LocalProjectile } = {}
 local _activeBeams: { ActiveBeam } = {}
+local _activeChargesByEntityId: { [string]: ActiveChargeVfx } = {}
 
 local function getOrCreateVfxFolder(): Folder
 	if _vfxFolder ~= nil and _vfxFolder.Parent ~= nil then
@@ -172,8 +203,9 @@ local function getEntityWorldPosition(entityId: string?): Vector3?
 	return nil
 end
 
-local function ensureWeaponTrail(character: Model): Trail?
-	local weapon = character:FindFirstChild(EQUIPPED_WEAPON_NAME)
+local function ensureWeaponTrailForHand(character: Model, hand: "Right" | "Left"): Trail?
+	local weaponName = if hand == "Left" then EQUIPPED_WEAPON_L_NAME else EQUIPPED_WEAPON_NAME
+	local weapon = character:FindFirstChild(weaponName)
 	if weapon == nil or not weapon:IsA("Model") then
 		return nil
 	end
@@ -215,8 +247,9 @@ local function ensureWeaponTrail(character: Model): Trail?
 	return trail
 end
 
-local function triggerWeaponTrail(
+local function triggerSingleHandTrail(
 	entityId: string,
+	hand: "Right" | "Left",
 	windupSeconds: number,
 	activeSeconds: number,
 	color: Color3
@@ -225,45 +258,191 @@ local function triggerWeaponTrail(
 	if model == nil then
 		return
 	end
-	local trail = ensureWeaponTrail(model)
+	local trail = ensureWeaponTrailForHand(model, hand)
 	if trail == nil then
 		return
 	end
 
 	_trailSeq += 1
 	local token = _trailSeq
-	_trailTokensByEntityId[entityId] = token
+	local tokenKey = entityId .. "_" .. hand
+	_trailTokensByKey[tokenKey] = token
 
 	task.spawn(function()
 		if windupSeconds > 0.01 then
 			task.wait(windupSeconds * 0.75)
 		end
-		if _trailTokensByEntityId[entityId] ~= token or trail.Parent == nil then
+		if _trailTokensByKey[tokenKey] ~= token or trail.Parent == nil then
 			return
 		end
 		trail.Color = ColorSequence.new(color, Color3.fromRGB(255, 255, 255))
 		trail.Enabled = true
 
 		task.wait(math.max(0.08, activeSeconds + 0.08))
-		if _trailTokensByEntityId[entityId] == token and trail.Parent ~= nil then
+		if _trailTokensByKey[tokenKey] == token and trail.Parent ~= nil then
 			trail.Enabled = false
 		end
 	end)
 end
 
+local function triggerWeaponTrail(
+	entityId: string,
+	windupSeconds: number,
+	activeSeconds: number,
+	color: Color3,
+	activeHand: string?
+): ()
+	local hand = activeHand or "Right"
+	if hand == "Left" then
+		triggerSingleHandTrail(entityId, "Left", windupSeconds, activeSeconds, color)
+	elseif hand == "Both" then
+		triggerSingleHandTrail(entityId, "Right", windupSeconds, activeSeconds, color)
+		triggerSingleHandTrail(entityId, "Left", windupSeconds, activeSeconds, color)
+	else
+		triggerSingleHandTrail(entityId, "Right", windupSeconds, activeSeconds, color)
+	end
+end
+
 local function disableWeaponTrailNow(entityId: string): ()
-	_trailTokensByEntityId[entityId] = -1
+	_trailTokensByKey[entityId .. "_Right"] = -1
+	_trailTokensByKey[entityId .. "_Left"] = -1
 	local model = findEntityModelById(entityId)
 	if model == nil then
 		return
 	end
-	local weapon = model:FindFirstChild(EQUIPPED_WEAPON_NAME)
-	if weapon ~= nil then
-		local trail = weapon:FindFirstChild("CombatSwingTrail", true)
-		if trail ~= nil and trail:IsA("Trail") then
-			trail.Enabled = false
+	for _, weaponName in ipairs({ EQUIPPED_WEAPON_NAME, EQUIPPED_WEAPON_L_NAME }) do
+		local weapon = model:FindFirstChild(weaponName)
+		if weapon ~= nil then
+			local trail = weapon:FindFirstChild("CombatSwingTrail", true)
+			if trail ~= nil and trail:IsA("Trail") then
+				trail.Enabled = false
+			end
 		end
 	end
+end
+
+local function clearChargeVfx(entityId: string): ()
+	local charge = _activeChargesByEntityId[entityId]
+	if charge == nil then
+		return
+	end
+	_activeChargesByEntityId[entityId] = nil
+
+	for _, hl in ipairs(charge.Highlights) do
+		if hl.Parent ~= nil then
+			hl:Destroy()
+		end
+	end
+	if charge.GaugeAnchor ~= nil and charge.GaugeAnchor.Parent ~= nil then
+		charge.GaugeAnchor:Destroy()
+	end
+end
+
+local function startChargeVfx(entityId: string, payload: { [string]: unknown }): ()
+	clearChargeVfx(entityId)
+	local model = findEntityModelById(entityId)
+	if model == nil then
+		return
+	end
+
+	local maxCharge = if typeof(payload["MaxChargeSeconds"]) == "number"
+		then math.max(0.1, payload["MaxChargeSeconds"] :: number)
+		else 0.85
+	local colorStart = if typeof(payload["ChargeColorStart"]) == "Color3"
+		then payload["ChargeColorStart"] :: Color3
+		else DEFAULT_CHARGE_COLOR_START
+	local colorMax = if typeof(payload["ChargeColorMax"]) == "Color3"
+		then payload["ChargeColorMax"] :: Color3
+		else DEFAULT_CHARGE_COLOR_MAX
+
+	local highlights: { Highlight } = {}
+	for _, weaponName in ipairs({ EQUIPPED_WEAPON_NAME, EQUIPPED_WEAPON_L_NAME }) do
+		local weapon = model:FindFirstChild(weaponName)
+		if weapon ~= nil and weapon:IsA("Model") then
+			local hl = Instance.new("Highlight")
+			hl.Name = "CombatChargeHighlight"
+			hl.Adornee = weapon
+			hl.DepthMode = Enum.HighlightDepthMode.Occluded
+			hl.FillColor = colorStart
+			hl.OutlineColor = colorStart
+			hl.FillTransparency = 1.0
+			hl.OutlineTransparency = 0.25
+			hl.Parent = weapon
+			table.insert(highlights, hl)
+		end
+	end
+
+	local localPlayer = Players.LocalPlayer
+	local isLocal = localPlayer ~= nil and localPlayer.Character == model
+	local gaugeAnchor: Part? = nil
+	local gaugeFill: Frame? = nil
+
+	if isLocal then
+		local hrp = model:FindFirstChild("HumanoidRootPart")
+		local anchorPos = if hrp ~= nil and hrp:IsA("BasePart")
+			then (hrp.Position - Vector3.new(0, 2.75, 0))
+			else (model:GetPivot().Position - Vector3.new(0, 2.75, 0))
+		local anchor = makeVfxPart(
+			"FootChargeGauge_" .. entityId,
+			Vector3.new(0.2, 0.2, 0.2),
+			CFrame.new(anchorPos),
+			colorStart,
+			1.0,
+			Enum.PartType.Block
+		)
+
+		local bb = Instance.new("BillboardGui")
+		bb.Name = "ChargeGaugeGui"
+		bb.Size = UDim2.fromOffset(78, 9)
+		bb.AlwaysOnTop = true
+		bb.LightInfluence = 0
+		bb.Adornee = anchor
+		bb.Parent = anchor
+
+		local track = Instance.new("Frame")
+		track.Name = "Track"
+		track.Size = UDim2.fromScale(1, 1)
+		track.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+		track.BackgroundTransparency = 0.25
+		track.BorderSizePixel = 0
+		track.Parent = bb
+
+		local trackCorner = Instance.new("UICorner")
+		trackCorner.CornerRadius = UDim.new(1, 0)
+		trackCorner.Parent = track
+
+		local trackStroke = Instance.new("UIStroke")
+		trackStroke.Color = Color3.fromRGB(220, 226, 236)
+		trackStroke.Transparency = 0.45
+		trackStroke.Thickness = 1
+		trackStroke.Parent = track
+
+		local fill = Instance.new("Frame")
+		fill.Name = "Fill"
+		fill.Size = UDim2.fromScale(0, 1)
+		fill.BackgroundColor3 = colorStart
+		fill.BorderSizePixel = 0
+		fill.Parent = track
+
+		local fillCorner = Instance.new("UICorner")
+		fillCorner.CornerRadius = UDim.new(1, 0)
+		fillCorner.Parent = fill
+
+		gaugeAnchor = anchor
+		gaugeFill = fill
+	end
+
+	_activeChargesByEntityId[entityId] = {
+		EntityId = entityId,
+		IsLocal = isLocal,
+		StartedAt = os.clock(),
+		MaxChargeSeconds = maxCharge,
+		ColorStart = colorStart,
+		ColorMax = colorMax,
+		Highlights = highlights,
+		GaugeAnchor = gaugeAnchor,
+		GaugeFill = gaugeFill,
+	}
 end
 
 local function spawnExpandingBurst(pos: Vector3, startRadius: number, endRadius: number, color: Color3, duration: number): ()
@@ -481,53 +660,133 @@ local function spawnLocalProjectile(payload: { [string]: unknown }): ()
 	local speed = if typeof(payload["Speed"]) == "number" then payload["Speed"] :: number else 60
 	local range = if typeof(payload["Range"]) == "number" then payload["Range"] :: number else 30
 	local radius = if typeof(payload["Radius"]) == "number" then payload["Radius"] :: number else 1.5
+	local widthVal = if typeof(payload["Width"]) == "number" then payload["Width"] :: number else nil
+	local rawLifetime = payload["LifetimeSeconds"] or payload["MaxLifetime"]
+	local lifetimeSeconds = if typeof(rawLifetime) == "number" and rawLifetime > 0 then rawLifetime :: number else nil
+	local fadeStartSeconds = if typeof(payload["FadeStartSeconds"]) == "number"
+		then math.max(0, payload["FadeStartSeconds"] :: number)
+		else nil
+	local visualStyle = if typeof(payload["VisualStyle"]) == "string" then payload["VisualStyle"] :: string else nil
 	local vfxKey = if typeof(payload["VfxKey"]) == "string" then payload["VfxKey"] :: string else nil
 	local color = resolveColorFromKey(vfxKey, nil, false)
 
-	local isLance = vfxKey ~= nil and string.find(vfxKey, "Lance", 1, true) ~= nil
-	local isOrb = vfxKey ~= nil and string.find(vfxKey, "Orb", 1, true) ~= nil
-
-	local size: Vector3
-	local shape: Enum.PartType
-	if isLance then
-		size = Vector3.new(0.55, 0.55, 4.2)
-		shape = Enum.PartType.Block
-	elseif isOrb then
-		local diam = math.clamp(radius * 0.9, 1.6, 3.6)
-		size = Vector3.new(diam, diam, diam)
-		shape = Enum.PartType.Ball
-	else
-		size = Vector3.new(0.85, 0.85, 2.2)
-		shape = Enum.PartType.Ball
-	end
+	local isAirSlash = visualStyle == "AirSlash"
+	local isLance = visualStyle == "Lance"
+		or (visualStyle == nil and vfxKey ~= nil and string.find(vfxKey, "Lance", 1, true) ~= nil)
+	local isOrb = visualStyle == "Orb"
+		or (visualStyle == nil and vfxKey ~= nil and string.find(vfxKey, "Orb", 1, true) ~= nil)
 
 	local startCF = CFrame.lookAt(origin :: Vector3, (origin :: Vector3) + dirUnit)
-	local part = makeVfxPart("LocalProjectile_" .. projId, size, startCF, color, 0.08, shape)
+	local parts: { Part } = {}
+	local baseTransparencies: { number } = {}
+	local arcSegments: { ArcSegment } = {}
+	local trails: { Trail } = {}
+	local part: Part
+	local light: PointLight? = nil
+	local baseLightBrightness = 2.2
 
-	local light = Instance.new("PointLight")
-	light.Color = color
-	light.Brightness = 2.2
-	light.Range = math.clamp(radius * 4, 8, 18)
-	light.Parent = part
+	if isAirSlash then
+		local slashWidth = math.max(widthVal or (radius * 2.8), 4.0)
+		local halfW = slashWidth * 0.5
+		part = makeVfxPart("LocalProjectile_" .. projId, Vector3.new(0.2, 0.2, 0.2), startCF, color, 1.0, Enum.PartType.Block)
 
-	local att0 = Instance.new("Attachment")
-	att0.Position = Vector3.new(0, size.Y * 0.45, 0)
-	att0.Parent = part
+		local segCount = 5
+		local bowDepth = math.clamp(slashWidth * 0.18, 0.6, 2.2)
+		local segLength = (slashWidth / segCount) * 1.18
+		for i = 1, segCount do
+			local u = ((i - 0.5) / segCount) * 2 - 1 -- [-1, 1] across arc width
+			local x = u * halfW
+			local z = -bowDepth * (1 - u * u) -- bow forward along -Z LookVector
+			local yaw = math.atan2(-2 * bowDepth * u, halfW)
+			local taper = 1 - 0.45 * math.abs(u)
+			local segSize = Vector3.new(segLength, 0.34 * taper, 0.95 * taper)
+			local localOffset = CFrame.new(x, 0, z) * CFrame.Angles(0, yaw, 0)
+			local segTrans = 0.08 + 0.16 * math.abs(u)
+			local segPart = makeVfxPart(
+				"AirSlashSeg_" .. tostring(i),
+				segSize,
+				startCF * localOffset,
+				color:Lerp(Color3.fromRGB(255, 255, 255), 0.35 * (1 - math.abs(u))),
+				segTrans,
+				Enum.PartType.Block
+			)
+			table.insert(parts, segPart)
+			table.insert(baseTransparencies, segTrans)
+			table.insert(arcSegments, { Part = segPart, LocalOffset = localOffset })
+		end
 
-	local att1 = Instance.new("Attachment")
-	att1.Position = Vector3.new(0, -size.Y * 0.45, 0)
-	att1.Parent = part
+		local pl = Instance.new("PointLight")
+		pl.Color = color
+		pl.Brightness = baseLightBrightness
+		pl.Range = math.clamp(slashWidth * 1.8, 10, 24)
+		pl.Parent = part
+		light = pl
 
-	local trail = Instance.new("Trail")
-	trail.Attachment0 = att0
-	trail.Attachment1 = att1
-	trail.Color = ColorSequence.new(color, Color3.fromRGB(255, 255, 255))
-	trail.Lifetime = 0.22
-	trail.FaceCamera = true
-	trail.LightEmission = 0.9
-	trail.Transparency = NumberSequence.new(0.15, 1)
-	trail.WidthScale = NumberSequence.new(1, 0.1)
-	trail.Parent = part
+		local att0 = Instance.new("Attachment")
+		att0.Position = Vector3.new(-halfW * 0.92, 0, 0)
+		att0.Parent = part
+
+		local att1 = Instance.new("Attachment")
+		att1.Position = Vector3.new(halfW * 0.92, 0, 0)
+		att1.Parent = part
+
+		local trail = Instance.new("Trail")
+		trail.Attachment0 = att0
+		trail.Attachment1 = att1
+		trail.Color = ColorSequence.new(color, Color3.fromRGB(255, 255, 255))
+		trail.Lifetime = 0.24
+		trail.FaceCamera = false
+		trail.LightEmission = 0.95
+		trail.Transparency = NumberSequence.new(0.25, 1)
+		trail.WidthScale = NumberSequence.new(1, 0.15)
+		trail.Parent = part
+		table.insert(trails, trail)
+	else
+		local size: Vector3
+		local shape: Enum.PartType
+		if isLance then
+			size = Vector3.new(0.55, 0.55, 4.2)
+			shape = Enum.PartType.Block
+		elseif isOrb then
+			local diam = math.clamp(radius * 0.9, 1.6, 3.6)
+			size = Vector3.new(diam, diam, diam)
+			shape = Enum.PartType.Ball
+		else
+			size = Vector3.new(0.85, 0.85, 2.2)
+			shape = Enum.PartType.Ball
+		end
+
+		part = makeVfxPart("LocalProjectile_" .. projId, size, startCF, color, 0.08, shape)
+		table.insert(parts, part)
+		table.insert(baseTransparencies, 0.08)
+
+		local pl = Instance.new("PointLight")
+		pl.Color = color
+		pl.Brightness = baseLightBrightness
+		pl.Range = math.clamp(radius * 4, 8, 18)
+		pl.Parent = part
+		light = pl
+
+		local att0 = Instance.new("Attachment")
+		att0.Position = Vector3.new(0, size.Y * 0.45, 0)
+		att0.Parent = part
+
+		local att1 = Instance.new("Attachment")
+		att1.Position = Vector3.new(0, -size.Y * 0.45, 0)
+		att1.Parent = part
+
+		local trail = Instance.new("Trail")
+		trail.Attachment0 = att0
+		trail.Attachment1 = att1
+		trail.Color = ColorSequence.new(color, Color3.fromRGB(255, 255, 255))
+		trail.Lifetime = 0.22
+		trail.FaceCamera = true
+		trail.LightEmission = 0.9
+		trail.Transparency = NumberSequence.new(0.15, 1)
+		trail.WidthScale = NumberSequence.new(1, 0.1)
+		trail.Parent = part
+		table.insert(trails, trail)
+	end
 
 	-- Subtle muzzle flash at launch point.
 	spawnExpandingBurst(origin :: Vector3, 0.35, math.clamp(radius * 0.8, 1.0, 2.4), color, 0.16)
@@ -535,10 +794,20 @@ local function spawnLocalProjectile(payload: { [string]: unknown }): ()
 	_activeProjectiles[projId] = {
 		Id = projId,
 		Part = part,
+		Parts = parts,
+		BaseTransparencies = baseTransparencies,
+		ArcSegments = arcSegments,
+		Trails = trails,
+		Light = light,
+		BaseLightBrightness = baseLightBrightness,
 		Direction = dirUnit,
 		Speed = speed,
 		Range = range,
 		Traveled = 0,
+		Elapsed = 0,
+		LifetimeSeconds = lifetimeSeconds,
+		FadeStartSeconds = fadeStartSeconds,
+		VisualStyle = visualStyle,
 		Color = color,
 		Radius = radius,
 		Finished = false,
@@ -561,13 +830,21 @@ local function destroyLocalProjectile(projId: string, impactPos: Vector3?, burst
 		spawnExpandingBurst(finalPos, 0.5, math.clamp(proj.Radius * 1.4, 2.2, 5.2), proj.Color, 0.26)
 	end
 
-	-- Keep trail alive briefly before cleanup.
-	proj.Part.Transparency = 1
-	local light = proj.Part:FindFirstChildOfClass("PointLight")
-	if light ~= nil then
-		light.Enabled = false
+	-- Hide visible geometry immediately; keep trail carrier alive briefly before cleanup.
+	for _, subPart in ipairs(proj.Parts) do
+		if subPart.Parent ~= nil then
+			subPart.Transparency = 1
+		end
+	end
+	if proj.Light ~= nil then
+		proj.Light.Enabled = false
 	end
 	task.delay(0.24, function()
+		for _, seg in ipairs(proj.ArcSegments) do
+			if seg.Part.Parent ~= nil then
+				seg.Part:Destroy()
+			end
+		end
 		if proj.Part.Parent ~= nil then
 			proj.Part:Destroy()
 		end
@@ -770,14 +1047,38 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 	local payload = rawPayload :: { [string]: unknown }
 	local vfxKey = if typeof(payload["VfxKey"]) == "string" then payload["VfxKey"] :: string else nil
 
-	if eventType == "WeaponM1" or eventType == "WeaponCritical" or eventType == "WeaponM2" then
+	if eventType == "M2ChargeStart" then
 		local entityId = payload["EntityId"]
 		if typeof(entityId) == "string" then
+			startChargeVfx(entityId, payload)
+		end
+	elseif eventType == "M2ChargeTier" then
+		local entityId = payload["EntityId"]
+		if typeof(entityId) == "string" then
+			local pos = getEntityWorldPosition(entityId)
+			if pos ~= nil then
+				local isMax = payload["IsMax"] == true
+				local color = resolveCueColor(payload["Color"], nil, vfxKey, DEFAULT_CHARGE_COLOR_MAX)
+				spawnGroundRing(pos - Vector3.new(0, 2.35, 0), if isMax then 6.2 else 4.2, color, if isMax then 0.34 else 0.24)
+			end
+		end
+	elseif eventType == "M2ChargeCancel" then
+		local entityId = payload["EntityId"]
+		if typeof(entityId) == "string" then
+			clearChargeVfx(entityId)
+		end
+	elseif eventType == "WeaponM1" or eventType == "WeaponCritical" or eventType == "WeaponM2" then
+		local entityId = payload["EntityId"]
+		if typeof(entityId) == "string" then
+			if eventType == "WeaponM2" then
+				clearChargeVfx(entityId)
+			end
 			local windup = if typeof(payload["WindupSeconds"]) == "number" then payload["WindupSeconds"] :: number else 0.12
 			local active = if typeof(payload["ActiveSeconds"]) == "number" then payload["ActiveSeconds"] :: number else 0.12
 			local isCrit = eventType == "WeaponCritical" or payload["IsCritical"] == true
+			local activeHand = if typeof(payload["ActiveHand"]) == "string" then payload["ActiveHand"] :: string else "Right"
 			local color = resolveColorFromKey(vfxKey, nil, isCrit)
-			triggerWeaponTrail(entityId, windup, active, color)
+			triggerWeaponTrail(entityId, windup, active, color, activeHand)
 
 			if isCrit or eventType == "WeaponM2" then
 				local pos = getEntityWorldPosition(entityId)
@@ -911,6 +1212,9 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 		handleVfxCue(payload, vfxKey)
 	elseif eventType == "ArenaLoaded" then
 		clearAllBeams()
+		for entityId in pairs(table.clone(_activeChargesByEntityId)) do
+			clearChargeVfx(entityId)
+		end
 	elseif eventType == "ScrollCast" then
 		local entityId = if typeof(payload["EntityId"]) == "string" then payload["EntityId"] :: string else nil
 		local casterPos = getEntityWorldPosition(entityId)
@@ -921,6 +1225,7 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 	elseif eventType == "EntityKilled" then
 		local victimId = if typeof(payload["VictimId"]) == "string" then payload["VictimId"] :: string else nil
 		if victimId ~= nil then
+			clearChargeVfx(victimId)
 			disableWeaponTrailNow(victimId)
 			local pos = getEntityWorldPosition(victimId)
 			if pos ~= nil then
@@ -940,14 +1245,82 @@ local function stepLocalVisuals(dt: number): ()
 			continue
 		end
 
+		proj.Elapsed += dt
 		local stepDist = proj.Speed * dt
 		proj.Traveled += stepDist
 		local nextPos = proj.Part.Position + proj.Direction * stepDist
-		proj.Part.CFrame = CFrame.lookAt(nextPos, nextPos + proj.Direction)
+		local nextCF = CFrame.lookAt(nextPos, nextPos + proj.Direction)
+		proj.Part.CFrame = nextCF
+		for _, seg in ipairs(proj.ArcSegments) do
+			if seg.Part.Parent ~= nil then
+				seg.Part.CFrame = nextCF * seg.LocalOffset
+			end
+		end
+
+		-- Smooth timed fade interpolation when FadeStartSeconds & LifetimeSeconds are configured.
+		if proj.FadeStartSeconds ~= nil and proj.LifetimeSeconds ~= nil and proj.LifetimeSeconds > proj.FadeStartSeconds then
+			if proj.Elapsed >= proj.FadeStartSeconds then
+				local fadeAlpha = math.clamp(
+					(proj.Elapsed - proj.FadeStartSeconds) / (proj.LifetimeSeconds - proj.FadeStartSeconds),
+					0,
+					1
+				)
+				for i, subPart in ipairs(proj.Parts) do
+					if subPart.Parent ~= nil then
+						local baseT = proj.BaseTransparencies[i] or 0.08
+						subPart.Transparency = baseT + (1 - baseT) * fadeAlpha
+					end
+				end
+				for _, tr in ipairs(proj.Trails) do
+					if tr.Parent ~= nil then
+						tr.Transparency = NumberSequence.new(0.15 + 0.85 * fadeAlpha, 1)
+					end
+				end
+				if proj.Light ~= nil then
+					proj.Light.Brightness = proj.BaseLightBrightness * (1 - fadeAlpha)
+				end
+			end
+		end
 
 		-- Failsafe cleanup in case ProjectileExpired packet was missed or delayed.
-		if proj.Traveled >= proj.Range + 4.0 then
+		local expired = if proj.LifetimeSeconds ~= nil
+			then (proj.Elapsed >= proj.LifetimeSeconds + 0.25)
+			else (proj.Traveled >= proj.Range + 4.0)
+		if expired then
 			destroyLocalProjectile(projId, nextPos, false)
+		end
+	end
+
+	if next(_activeChargesByEntityId) ~= nil then
+		local now = os.clock()
+		for entityId, charge in pairs(table.clone(_activeChargesByEntityId)) do
+			local model = findEntityModelById(entityId)
+			if model == nil then
+				clearChargeVfx(entityId)
+				continue
+			end
+			local ratio = math.clamp((now - charge.StartedAt) / charge.MaxChargeSeconds, 0, 1)
+			local lerpColor = charge.ColorStart:Lerp(charge.ColorMax, ratio)
+			local fillTransparency = 1.0 - (0.65 * ratio) -- 1.0 -> 0.35
+
+			for _, hl in ipairs(charge.Highlights) do
+				if hl.Parent ~= nil then
+					hl.FillTransparency = fillTransparency
+					hl.FillColor = lerpColor
+					hl.OutlineColor = lerpColor
+				end
+			end
+
+			if charge.GaugeAnchor ~= nil and charge.GaugeAnchor.Parent ~= nil then
+				local hrp = model:FindFirstChild("HumanoidRootPart")
+				if hrp ~= nil and hrp:IsA("BasePart") then
+					charge.GaugeAnchor.CFrame = CFrame.new(hrp.Position - Vector3.new(0, 2.75, 0))
+				end
+			end
+			if charge.GaugeFill ~= nil and charge.GaugeFill.Parent ~= nil then
+				charge.GaugeFill.Size = UDim2.fromScale(ratio, 1)
+				charge.GaugeFill.BackgroundColor3 = lerpColor
+			end
 		end
 	end
 
@@ -1012,8 +1385,11 @@ function VfxRouter:Stop(): ()
 	for projId in pairs(table.clone(_activeProjectiles)) do
 		destroyLocalProjectile(projId, nil, false)
 	end
+	for entityId in pairs(table.clone(_activeChargesByEntityId)) do
+		clearChargeVfx(entityId)
+	end
 	clearAllBeams()
-	table.clear(_trailTokensByEntityId)
+	table.clear(_trailTokensByKey)
 end
 
 return VfxRouter

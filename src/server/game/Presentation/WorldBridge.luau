@@ -63,6 +63,13 @@ type SwingState = {
 	ActionKind: string,
 	ComboStep: number,
 	IsCritical: boolean,
+	ActiveHand: CombatTypes.ActiveHand,
+}
+
+type ChargePoseState = {
+	StartTime: number,
+	MaxChargeSeconds: number,
+	WeaponId: string,
 }
 
 type DashImpulseState = {
@@ -100,6 +107,11 @@ type PlayerRigBinding = {
 	WeaponGripR: Attachment?,
 	WeaponMotor: Motor6D?,
 	WeaponModel: Model?,
+	LeftHand: BasePart?,
+	WeaponGripL: Attachment?,
+	WeaponMotorL: Motor6D?,
+	WeaponModelL: Model?,
+	WieldMode: CombatTypes.WieldMode,
 	WeaponId: string?,
 	LastWalkSpeed: number,
 	LastHudSentAt: number,
@@ -134,7 +146,9 @@ type DummySpawnSpec = {
 
 local ENCOUNTER_FOLDER_NAME = "ActiveEncounter"
 local EQUIPPED_WEAPON_NAME = "EquippedWeapon"
+local EQUIPPED_WEAPON_L_NAME = "EquippedWeapon_L"
 local WEAPON_MOTOR_NAME = "WeaponMotor_R"
+local WEAPON_MOTOR_L_NAME = "WeaponMotor_L"
 local HUD_SYNC_INTERVAL = 0.10 -- ~10Hz
 local SWING_COMMITMENT_SPEED_MULT = 0.45
 local PARRY_STANCE_SPEED_MULT = 0.35
@@ -153,6 +167,8 @@ local MONSTER_LIFT_SMOOTH_RATE = 14.0
 local FACING_SNAP_INTENTS: { [string]: boolean } = {
 	M1 = true,
 	M2 = true,
+	M2Start = true,
+	M2Release = true,
 	Scroll1 = true,
 	Scroll2 = true,
 	Dash = true,
@@ -176,6 +192,7 @@ local _playerBindingsByEntityId: { [string]: PlayerRigBinding } = {}
 local _intendedFacingByEntityId: { [string]: IntendedFacingHint } = {}
 local _lastDashDirByEntityId: { [string]: Vector3 } = {}
 local _swingByEntityId: { [string]: SwingState } = {}
+local _chargePoseByEntityId: { [string]: ChargePoseState } = {}
 local _dashImpulseByEntityId: { [string]: DashImpulseState } = {}
 local _monsterImpulseByEntityId: { [string]: MonsterImpulseState } = {}
 local _liveLiftByEntityId: { [string]: LiveLiftState } = {}
@@ -447,6 +464,19 @@ local function clearEquippedWeaponVisual(binding: PlayerRigBinding): ()
 		end
 		binding.WeaponModel = nil
 	end
+	if binding.WeaponMotorL ~= nil then
+		if binding.WeaponMotorL.Parent ~= nil then
+			binding.WeaponMotorL:Destroy()
+		end
+		binding.WeaponMotorL = nil
+	end
+	if binding.WeaponModelL ~= nil then
+		if binding.WeaponModelL.Parent ~= nil then
+			binding.WeaponModelL:Destroy()
+		end
+		binding.WeaponModelL = nil
+	end
+	binding.WieldMode = "Single"
 	binding.WeaponId = nil
 end
 
@@ -454,23 +484,35 @@ local function equipWeaponOnBinding(binding: PlayerRigBinding, weaponId: string?
 	local character = binding.Character
 	local rightHand = binding.RightHand
 	local weaponGripR = binding.WeaponGripR
+	local leftHand = binding.LeftHand
+	local weaponGripL = binding.WeaponGripL
 	if character == nil or character.Parent == nil or rightHand == nil or rightHand.Parent == nil or weaponGripR == nil then
 		return
 	end
 
-	-- Remove any stale weapon or motor on this character.
+	-- Remove any stale weapons or motors on this character (both hands).
 	clearEquippedWeaponVisual(binding)
 	local existingWeapon = character:FindFirstChild(EQUIPPED_WEAPON_NAME)
 	if existingWeapon ~= nil then
 		existingWeapon:Destroy()
 	end
+	local existingWeaponL = character:FindFirstChild(EQUIPPED_WEAPON_L_NAME)
+	if existingWeaponL ~= nil then
+		existingWeaponL:Destroy()
+	end
 	local existingMotor = rightHand:FindFirstChild(WEAPON_MOTOR_NAME)
 	if existingMotor ~= nil then
 		existingMotor:Destroy()
 	end
+	if leftHand ~= nil then
+		local existingMotorL = leftHand:FindFirstChild(WEAPON_MOTOR_L_NAME)
+		if existingMotorL ~= nil then
+			existingMotorL:Destroy()
+		end
+	end
 
 	if weaponId == nil or weaponId == "" then
-		LiveHitboxAdapter:BindWeaponModel(binding.EntityId, nil)
+		LiveHitboxAdapter:BindWeaponModel(binding.EntityId, nil, nil)
 		return
 	end
 
@@ -478,11 +520,12 @@ local function equipWeaponOnBinding(binding: PlayerRigBinding, weaponId: string?
 	weaponModel.Name = EQUIPPED_WEAPON_NAME
 	weaponModel:SetAttribute("WeaponId", weaponId)
 	weaponModel:SetAttribute("OwnerEntityId", binding.EntityId)
+	weaponModel:SetAttribute("Hand", "Right")
 
 	local primary = weaponModel.PrimaryPart
 	if primary == nil then
 		weaponModel:Destroy()
-		LiveHitboxAdapter:BindWeaponModel(binding.EntityId, nil)
+		LiveHitboxAdapter:BindWeaponModel(binding.EntityId, nil, nil)
 		return
 	end
 
@@ -505,22 +548,60 @@ local function equipWeaponOnBinding(binding: PlayerRigBinding, weaponId: string?
 	binding.WeaponMotor = motor
 	binding.WeaponId = weaponId
 
-	LiveHitboxAdapter:BindWeaponModel(binding.EntityId, weaponModel)
+	local weaponDef = WeaponComboEngine:GetWeaponDef(weaponId)
+	local wieldMode: CombatTypes.WieldMode = if weaponDef ~= nil and weaponDef.WieldMode == "Dual" then "Dual" else "Single"
+	binding.WieldMode = wieldMode
+
+	local weaponModelL: Model? = nil
+	if wieldMode == "Dual" and leftHand ~= nil and leftHand.Parent ~= nil and weaponGripL ~= nil then
+		local offHand = AssetRegistry:GetWeaponModel(weaponId)
+		offHand.Name = EQUIPPED_WEAPON_L_NAME
+		offHand:SetAttribute("WeaponId", weaponId)
+		offHand:SetAttribute("OwnerEntityId", binding.EntityId)
+		offHand:SetAttribute("Hand", "Left")
+
+		local primaryL = offHand.PrimaryPart
+		if primaryL ~= nil then
+			local weaponGripAttL = AssetRegistry:GetAttachment(offHand, "Grip")
+			local gripCFrameL = if weaponGripAttL ~= nil then weaponGripAttL.CFrame else CFrame.identity
+			local mirrorRot = CFrame.Angles(0, math.pi, 0)
+
+			offHand:PivotTo(leftHand.CFrame * weaponGripL.CFrame * mirrorRot * gripCFrameL:Inverse())
+			offHand.Parent = character
+
+			local motorL = Instance.new("Motor6D")
+			motorL.Name = WEAPON_MOTOR_L_NAME
+			motorL.Part0 = leftHand
+			motorL.Part1 = primaryL
+			motorL.C0 = weaponGripL.CFrame * mirrorRot
+			motorL.C1 = gripCFrameL
+			motorL.Parent = leftHand
+
+			binding.WeaponModelL = offHand
+			binding.WeaponMotorL = motorL
+			weaponModelL = offHand
+		else
+			offHand:Destroy()
+		end
+	end
+
+	LiveHitboxAdapter:BindWeaponModel(binding.EntityId, weaponModel, weaponModelL)
 end
 
 -- Computes procedural Motor6D C0 offset during a melee/cast swing so graybox weapons visually swing
 -- AND sweep their ShapecastHitbox DmgPoints cleanly across the front arc even with placeholder AnimKeys.
-local function computeProceduralSwingOffset(swing: SwingState, elapsed: number): CFrame
+local function computeProceduralSwingOffset(swing: SwingState, elapsed: number, hand: ("Right" | "Left")?): CFrame
 	local windup = math.max(0.03, swing.WindupSeconds)
 	local active = math.max(0.05, swing.ActiveSeconds)
 	local recovery = math.max(0.05, swing.RecoverySeconds)
 
+	local sideSign = if hand == "Left" then -1 else 1
 	local isEvenStep = (swing.ComboStep % 2) == 0
 	local isM2 = swing.ActionKind == "M2"
 	local isCrit = swing.IsCritical
 
-	local startYaw = if isM2 then math.rad(12) elseif isEvenStep then math.rad(72) else math.rad(-68)
-	local endYaw = if isM2 then math.rad(-18) elseif isEvenStep then math.rad(-78) else math.rad(78)
+	local startYaw = (if isM2 then math.rad(12) elseif isEvenStep then math.rad(72) else math.rad(-68)) * sideSign
+	local endYaw = (if isM2 then math.rad(-18) elseif isEvenStep then math.rad(-78) else math.rad(78)) * sideSign
 	local windupPitch = if isM2 then math.rad(42) elseif isCrit then math.rad(35) else math.rad(18)
 	local activePitch = if isM2 then math.rad(-25) else math.rad(-10)
 	local reachZ = if isM2 then -2.4 elseif isCrit then -2.0 else -1.55
@@ -539,13 +620,21 @@ local function computeProceduralSwingOffset(swing: SwingState, elapsed: number):
 		local forwardReach = reachZ * math.sin(math.pi * math.clamp(0.15 + sweep * 0.85, 0, 1))
 		local lateralX = -math.sin(yaw) * 0.85
 		return CFrame.new(lateralX, 0.25, forwardReach)
-			* CFrame.Angles(pitch, yaw, math.rad(if isEvenStep then 18 else -18))
+			* CFrame.Angles(pitch, yaw, math.rad(if isEvenStep then 18 else -18) * sideSign)
 	else
 		local t = math.clamp((elapsed - windup - active) / recovery, 0, 1)
 		local inv = 1 - t
 		return CFrame.new(0, 0.1 * inv, reachZ * 0.25 * inv)
 			* CFrame.Angles(activePitch * inv, endYaw * inv, 0)
 	end
+end
+
+local function computeProceduralChargeOffset(elapsed: number, maxChargeSeconds: number, now: number, hand: "Right" | "Left"): CFrame
+	local alpha = math.clamp(elapsed / math.max(0.05, maxChargeSeconds), 0, 1)
+	local sideSign = if hand == "Left" then -1 else 1
+	local tremble = math.sin(now * 48) * 0.045 * alpha
+	return CFrame.new(0.18 * alpha * sideSign, 0.28 * alpha + tremble, 0.58 * alpha)
+		* CFrame.Angles(math.rad(28 * alpha) + tremble, math.rad(14 * alpha) * sideSign, 0)
 end
 
 local function createMonsterBillboard(primary: BasePart, displayName: string, tier: string): (
@@ -1561,9 +1650,10 @@ local function bindPlayerCharacter(binding: PlayerRigBinding, character: Model):
 		local gripOffsetR = if isRightR15 then CFrame.new(0, -0.15, 0) else CFrame.new(0, -1.0, 0)
 		weaponGripR = ensureAttachment(rightHand, "WeaponGrip_R", gripOffsetR)
 	end
+	local weaponGripL: Attachment? = nil
 	if leftHand ~= nil then
 		local gripOffsetL = if isLeftR15 then CFrame.new(0, -0.15, 0) else CFrame.new(0, -1.0, 0)
-		ensureAttachment(leftHand, "WeaponGrip_L", gripOffsetL)
+		weaponGripL = ensureAttachment(leftHand, "WeaponGrip_L", gripOffsetL)
 	end
 
 	character:SetAttribute("EntityId", entity.Id)
@@ -1574,6 +1664,8 @@ local function bindPlayerCharacter(binding: PlayerRigBinding, character: Model):
 	binding.RootPart = hrp
 	binding.RightHand = rightHand
 	binding.WeaponGripR = weaponGripR
+	binding.LeftHand = leftHand
+	binding.WeaponGripL = weaponGripL
 	binding.LastWalkSpeed = -1
 
 	LiveHitboxAdapter:BindEntityModel(entity.Id, character)
@@ -1582,9 +1674,10 @@ local function bindPlayerCharacter(binding: PlayerRigBinding, character: Model):
 	binding.DiedConn = humanoid.Died:Connect(function()
 		HitboxService:CancelEntityHitboxes(entity.Id)
 		_swingByEntityId[entity.Id] = nil
+		_chargePoseByEntityId[entity.Id] = nil
 		clearDashMotion(entity.Id, hrp)
 		clearLiveLiftForEntity(entity.Id, hrp)
-		LiveHitboxAdapter:BindWeaponModel(entity.Id, nil)
+		LiveHitboxAdapter:BindWeaponModel(entity.Id, nil, nil)
 	end)
 
 	-- Place newly spawned character onto the active arena's PlayerSpawn_1..3 (facing +X into the room).
@@ -1761,16 +1854,43 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 			end
 			markEntityHudDirty(entityId)
 		end
+	elseif eventType == "M2ChargeStart" then
+		local entityId = payload["EntityId"]
+		if typeof(entityId) == "string" then
+			snapPlayerFacingXZ(entityId, nil)
+			_swingByEntityId[entityId] = nil
+			local maxCharge = if typeof(payload["MaxChargeSeconds"]) == "number" then payload["MaxChargeSeconds"] :: number else 0.85
+			local weaponId = if typeof(payload["WeaponId"]) == "string" then payload["WeaponId"] :: string else ""
+			_chargePoseByEntityId[entityId] = {
+				StartTime = os.clock(),
+				MaxChargeSeconds = maxCharge,
+				WeaponId = weaponId,
+			}
+			markEntityHudDirty(entityId)
+		end
+	elseif eventType == "M2ChargeCancel" then
+		local entityId = payload["EntityId"]
+		if typeof(entityId) == "string" then
+			_chargePoseByEntityId[entityId] = nil
+			markEntityHudDirty(entityId)
+		end
 	elseif eventType == "WeaponM1" or eventType == "WeaponCritical" or eventType == "WeaponM2" then
 		local entityId = payload["EntityId"]
 		if typeof(entityId) == "string" then
 			snapPlayerFacingXZ(entityId, nil)
+			if eventType == "WeaponM2" then
+				_chargePoseByEntityId[entityId] = nil
+			end
 
 			local windup = if typeof(payload["WindupSeconds"]) == "number" then payload["WindupSeconds"] :: number else 0.14
 			local active = if typeof(payload["ActiveSeconds"]) == "number" then payload["ActiveSeconds"] :: number else 0.12
 			local recovery = if typeof(payload["RecoverySeconds"]) == "number" then payload["RecoverySeconds"] :: number else 0.18
 			local comboStep = if typeof(payload["ComboStep"]) == "number" then payload["ComboStep"] :: number else 1
 			local isCritical = payload["IsCritical"] == true or eventType == "WeaponCritical"
+			local rawHand = payload["ActiveHand"]
+			local activeHand: CombatTypes.ActiveHand = if rawHand == "Left" or rawHand == "Both" or rawHand == "Right"
+				then rawHand :: CombatTypes.ActiveHand
+				else "Right"
 
 			_swingByEntityId[entityId] = {
 				StartTime = os.clock(),
@@ -1780,6 +1900,7 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 				ActionKind = if eventType == "WeaponM2" then "M2" elseif isCritical then "Critical" else "M1",
 				ComboStep = comboStep,
 				IsCritical = isCritical,
+				ActiveHand = activeHand,
 			}
 
 			local lunge = payload["LungeDisplacement"]
@@ -1799,6 +1920,7 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 		if typeof(entityId) == "string" then
 			HitboxService:CancelEntityHitboxes(entityId)
 			_swingByEntityId[entityId] = nil
+			_chargePoseByEntityId[entityId] = nil
 			-- Do NOT write hrp.CFrame or overwrite entity.CFrame here: DefenseService already displaced
 			-- entity.CFrame along the dash vector and server CFrame writes stall client-owned velocity.
 			applyDashPhysics(entityId, payload)
@@ -1809,6 +1931,7 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 		if typeof(entityId) == "string" then
 			HitboxService:CancelEntityHitboxes(entityId)
 			_swingByEntityId[entityId] = nil
+			_chargePoseByEntityId[entityId] = nil
 			markEntityHudDirty(entityId)
 		end
 	elseif eventType == "DamageApplied" then
@@ -1835,6 +1958,7 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 		if typeof(entityId) == "string" then
 			HitboxService:CancelEntityHitboxes(entityId)
 			_swingByEntityId[entityId] = nil
+			_chargePoseByEntityId[entityId] = nil
 			local monsterVisual = _monsterVisualsById[entityId]
 			local entity = EntityManager:GetEntity(entityId)
 			if monsterVisual ~= nil and entity ~= nil then
@@ -1848,6 +1972,7 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 		if typeof(victimId) == "string" then
 			HitboxService:CancelEntityHitboxes(victimId)
 			_swingByEntityId[victimId] = nil
+			_chargePoseByEntityId[victimId] = nil
 			clearDashMotion(victimId, nil)
 			clearLiveLiftForEntity(victimId, nil)
 			_monsterImpulseByEntityId[victimId] = nil
@@ -2077,6 +2202,11 @@ function WorldBridge:AttachPlayer(player: Player, entity: CombatTypes.Entity): (
 		WeaponGripR = nil,
 		WeaponMotor = nil,
 		WeaponModel = nil,
+		LeftHand = nil,
+		WeaponGripL = nil,
+		WeaponMotorL = nil,
+		WeaponModelL = nil,
+		WieldMode = "Single",
 		WeaponId = nil,
 		LastWalkSpeed = -1,
 		LastHudSentAt = 0,
@@ -2111,6 +2241,7 @@ function WorldBridge:DetachPlayer(player: Player): ()
 	_intendedFacingByEntityId[binding.EntityId] = nil
 	_lastDashDirByEntityId[binding.EntityId] = nil
 	_swingByEntityId[binding.EntityId] = nil
+	_chargePoseByEntityId[binding.EntityId] = nil
 	clearDashMotion(binding.EntityId, binding.RootPart)
 	clearLiveLiftForEntity(binding.EntityId, binding.RootPart)
 	_hudDirtyByEntityId[binding.EntityId] = nil
@@ -2186,6 +2317,9 @@ function WorldBridge:Tick(dt: number): ()
 				targetSpeed = 0
 			else
 				local swing = _swingByEntityId[entity.Id]
+				local chargePose = _chargePoseByEntityId[entity.Id]
+				local leftRestC0 = if binding.WeaponGripL ~= nil then binding.WeaponGripL.CFrame * CFrame.Angles(0, math.pi, 0) else nil
+
 				if swing ~= nil then
 					local elapsed = now - swing.StartTime
 					local activeEnd = swing.WindupSeconds + swing.ActiveSeconds
@@ -2194,6 +2328,9 @@ function WorldBridge:Tick(dt: number): ()
 						_swingByEntityId[entity.Id] = nil
 						if binding.WeaponMotor ~= nil and binding.WeaponGripR ~= nil then
 							binding.WeaponMotor.C0 = binding.WeaponGripR.CFrame
+						end
+						if binding.WeaponMotorL ~= nil and leftRestC0 ~= nil then
+							binding.WeaponMotorL.C0 = leftRestC0
 						end
 					else
 						if elapsed < activeEnd then
@@ -2204,8 +2341,35 @@ function WorldBridge:Tick(dt: number): ()
 							targetSpeed = baseMoveSpeed * mult
 						end
 
-						if _proceduralWeaponSwingEnabled and binding.WeaponMotor ~= nil and binding.WeaponGripR ~= nil then
-							binding.WeaponMotor.C0 = binding.WeaponGripR.CFrame * computeProceduralSwingOffset(swing, elapsed)
+						if _proceduralWeaponSwingEnabled then
+							local activeHand = swing.ActiveHand
+							if binding.WeaponMotor ~= nil and binding.WeaponGripR ~= nil then
+								if activeHand == "Right" or activeHand == "Both" then
+									binding.WeaponMotor.C0 = binding.WeaponGripR.CFrame * computeProceduralSwingOffset(swing, elapsed, "Right")
+								else
+									binding.WeaponMotor.C0 = binding.WeaponGripR.CFrame
+								end
+							end
+							if binding.WeaponMotorL ~= nil and leftRestC0 ~= nil then
+								if activeHand == "Left" or activeHand == "Both" then
+									binding.WeaponMotorL.C0 = leftRestC0 * computeProceduralSwingOffset(swing, elapsed, "Left")
+								else
+									binding.WeaponMotorL.C0 = leftRestC0
+								end
+							end
+						end
+					end
+				elseif entity.CombatState == "Charging" or chargePose ~= nil then
+					targetSpeed = baseMoveSpeed * WeaponComboEngine:GetChargeMoveSpeedMultiplier(entity, now)
+					if _proceduralWeaponSwingEnabled and chargePose ~= nil then
+						local chargeElapsed = now - chargePose.StartTime
+						if binding.WeaponMotor ~= nil and binding.WeaponGripR ~= nil then
+							binding.WeaponMotor.C0 = binding.WeaponGripR.CFrame
+								* computeProceduralChargeOffset(chargeElapsed, chargePose.MaxChargeSeconds, now, "Right")
+						end
+						if binding.WeaponMotorL ~= nil and leftRestC0 ~= nil then
+							binding.WeaponMotorL.C0 = leftRestC0
+								* computeProceduralChargeOffset(chargeElapsed, chargePose.MaxChargeSeconds, now, "Left")
 						end
 					end
 				elseif entity.CombatState == "Parrying" then
@@ -2213,6 +2377,9 @@ function WorldBridge:Tick(dt: number): ()
 				else
 					if binding.WeaponMotor ~= nil and binding.WeaponGripR ~= nil and binding.WeaponMotor.C0 ~= binding.WeaponGripR.CFrame then
 						binding.WeaponMotor.C0 = binding.WeaponGripR.CFrame
+					end
+					if binding.WeaponMotorL ~= nil and leftRestC0 ~= nil and binding.WeaponMotorL.C0 ~= leftRestC0 then
+						binding.WeaponMotorL.C0 = leftRestC0
 					end
 				end
 			end
@@ -2330,6 +2497,7 @@ function WorldBridge:Reset(): ()
 	table.clear(_intendedFacingByEntityId)
 	table.clear(_lastDashDirByEntityId)
 	table.clear(_swingByEntityId)
+	table.clear(_chargePoseByEntityId)
 	table.clear(_dashImpulseByEntityId)
 	table.clear(_monsterImpulseByEntityId)
 	table.clear(_liveLiftByEntityId)

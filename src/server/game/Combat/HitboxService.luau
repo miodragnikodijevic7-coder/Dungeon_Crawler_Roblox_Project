@@ -26,6 +26,7 @@ export type MeleeWindowRequest = {
 	RecoverySeconds: number,
 	ActionKind: string,
 	WeaponId: string?,
+	ActiveHand: CombatTypes.ActiveHand?,
 	Presentation: CombatTypes.PresentationKeys?,
 	TotalPasses: number?,
 	OnActiveStart: (() -> ())?,
@@ -117,6 +118,17 @@ end
 local function isPointInProjectile(queryCFrame: CFrame, spec: CombatTypes.HitboxSpec, worldPos: Vector3): boolean
 	local range = spec.Range or 30.0
 	local radius = spec.Radius or 1.5
+	if (spec.Width ~= nil and spec.Width > 0) or spec.VisualStyle == "AirSlash" then
+		local safeRange = math.max(0, range)
+		local halfWidth = math.max(radius, (spec.Width or (radius * 2.4)) * 0.5)
+		local halfHeight = math.max(radius, 1.5)
+		local localPos = queryCFrame:PointToObjectSpace(worldPos)
+		local forward = -localPos.Z
+		return forward >= -EPSILON
+			and forward <= safeRange + EPSILON
+			and math.abs(localPos.X) <= halfWidth + EPSILON
+			and math.abs(localPos.Y) <= halfHeight + EPSILON
+	end
 	return isPointInForwardCapsule(queryCFrame, range, radius, worldPos)
 end
 
@@ -147,7 +159,7 @@ function HitboxService:Query(
 	spec: CombatTypes.HitboxSpec,
 	origin: CFrame?
 ): { CombatTypes.Entity }
-	if spec.MaxTargets ~= nil and spec.MaxTargets <= 0 then
+	if spec.PierceEnemies ~= true and spec.MaxTargets ~= nil and spec.MaxTargets <= 0 then
 		return {}
 	end
 
@@ -179,7 +191,10 @@ function HitboxService:Query(
 		return a.Entity.Id < b.Entity.Id
 	end)
 
-	local limit = if spec.MaxTargets ~= nil then math.min(spec.MaxTargets, #candidates) else #candidates
+	local limit = if spec.PierceEnemies == true
+		then #candidates
+		elseif spec.MaxTargets ~= nil then math.min(spec.MaxTargets, #candidates)
+		else #candidates
 	local results: { CombatTypes.Entity } = {}
 	for index = 1, limit do
 		results[index] = candidates[index].Entity

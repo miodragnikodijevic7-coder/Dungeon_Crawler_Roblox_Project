@@ -19,6 +19,7 @@ type CachedAnimatorState = {
 	Animator: Animator,
 	Tracks: { [string]: AnimationTrack },
 	ActiveCombatTrack: AnimationTrack?,
+	ActiveChargeTrack: AnimationTrack?,
 }
 
 type ProceduralWobble = {
@@ -41,6 +42,7 @@ local _charAddedConn: RBXScriptConnection? = nil
 local _renderConn: RBXScriptConnection? = nil
 
 local _animatorCache: { [Animator]: CachedAnimatorState } = {}
+local _activeChargeTracksByEntityId: { [string]: AnimationTrack } = {}
 local _activeWobblesByEntityId: { [string]: ProceduralWobble } = {}
 local _defaultAnimateIds: { [Animation]: string } = {}
 local _localEntityId: string? = nil
@@ -225,6 +227,7 @@ local function getAnimatorState(animator: Animator): CachedAnimatorState
 		Animator = animator,
 		Tracks = {},
 		ActiveCombatTrack = nil,
+		ActiveChargeTrack = nil,
 	}
 	_animatorCache[animator] = state
 
@@ -271,13 +274,30 @@ local function applyLocomotionForCharacter(character: Model, weaponId: string?):
 	end
 end
 
+local function stopActiveChargeTrack(entityId: string): ()
+	local track = _activeChargeTracksByEntityId[entityId]
+	if track == nil then
+		return
+	end
+	_activeChargeTracksByEntityId[entityId] = nil
+	if track.IsPlaying then
+		track:Stop(0.06)
+	end
+	for _, cached in pairs(_animatorCache) do
+		if cached.ActiveChargeTrack == track then
+			cached.ActiveChargeTrack = nil
+		end
+	end
+end
+
 local function playCombatAnim(
 	entityId: string,
 	animKey: string,
 	totalSeconds: number?,
 	attackSpeed: number?,
 	allowFallbackWobble: boolean?,
-	loopedOverride: boolean?
+	loopedOverride: boolean?,
+	isChargeLoop: boolean?
 ): ()
 	local model = findEntityModelById(entityId)
 	if model == nil then
@@ -335,12 +355,19 @@ local function playCombatAnim(
 	end
 
 	local speed = if attackSpeed ~= nil and attackSpeed > 0 then math.clamp(attackSpeed, 0.25, 4.0) else 1.0
-	if totalSeconds ~= nil and totalSeconds > 0.02 and track.Length > 0.02 then
+	if not isChargeLoop and totalSeconds ~= nil and totalSeconds > 0.02 and track.Length > 0.02 then
 		speed = math.clamp(track.Length / totalSeconds, 0.25, 4.0)
 	end
 
 	track:Play(entry.FadeTime, 1.0, speed)
 	state.ActiveCombatTrack = track
+	if isChargeLoop then
+		state.ActiveChargeTrack = track
+		_activeChargeTracksByEntityId[entityId] = track
+	elseif state.ActiveChargeTrack == track then
+		state.ActiveChargeTrack = nil
+		_activeChargeTracksByEntityId[entityId] = nil
+	end
 end
 
 local function handlePresentationEvent(eventType: unknown, rawPayload: unknown): ()
@@ -353,6 +380,7 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 		local entityId = payload["EntityId"]
 		local weaponId = payload["WeaponId"]
 		if typeof(entityId) == "string" then
+			stopActiveChargeTrack(entityId)
 			local weaponStr = if typeof(weaponId) == "string" then weaponId else nil
 			if entityId == _localEntityId then
 				_localWeaponId = weaponStr
@@ -362,7 +390,27 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 				applyLocomotionForCharacter(model, weaponStr)
 			end
 		end
+	elseif eventType == "M2ChargeCancel" then
+		local entityId = payload["EntityId"]
+		if typeof(entityId) == "string" then
+			stopActiveChargeTrack(entityId)
+		end
+		return
+	elseif
+		eventType == "WeaponM2"
+		or eventType == "DashStart"
+		or eventType == "ParryStart"
+		or eventType == "PoiseBreak"
+		or eventType == "EntityKilled"
+	then
+		local entityId = payload["EntityId"] or payload["VictimId"]
+		if typeof(entityId) == "string" then
+			stopActiveChargeTrack(entityId)
+		end
 	elseif eventType == "ArenaLoaded" then
+		for entityId in pairs(table.clone(_activeChargeTracksByEntityId)) do
+			stopActiveChargeTrack(entityId)
+		end
 		for entityId in pairs(table.clone(_activeWobblesByEntityId)) do
 			clearWobbleForEntity(entityId)
 		end
@@ -393,10 +441,17 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 		elseif windup ~= nil and active ~= nil and recovery ~= nil then (windup + active + recovery)
 		else nil
 	local attackSpeed = if typeof(payload["AttackSpeed"]) == "number" then payload["AttackSpeed"] :: number else nil
-	local loopedOverride = if typeof(payload["Looped"]) == "boolean" then payload["Looped"] :: boolean else nil
+	local isChargeLoop = eventType == "M2ChargeStart"
+	local loopedOverride = if isChargeLoop
+		then true
+		elseif typeof(payload["Looped"]) == "boolean" then payload["Looped"] :: boolean
+		else nil
 	local allowFallback = eventType == "PlayAnim" and payload["FallbackWobble"] ~= false
 
-	playCombatAnim(entityId, animKey, totalSeconds, attackSpeed, allowFallback, loopedOverride)
+	if isChargeLoop then
+		stopActiveChargeTrack(entityId)
+	end
+	playCombatAnim(entityId, animKey, totalSeconds, attackSpeed, allowFallback, loopedOverride, isChargeLoop)
 end
 
 local function handleStateSync(rawSync: unknown): ()
@@ -476,9 +531,13 @@ function AnimationRouter:Stop(): ()
 		_renderConn:Disconnect()
 		_renderConn = nil
 	end
+	for entityId in pairs(table.clone(_activeChargeTracksByEntityId)) do
+		stopActiveChargeTrack(entityId)
+	end
 	for entityId in pairs(table.clone(_activeWobblesByEntityId)) do
 		clearWobbleForEntity(entityId)
 	end
+	table.clear(_activeChargeTracksByEntityId)
 	table.clear(_animatorCache)
 	table.clear(_defaultAnimateIds)
 end

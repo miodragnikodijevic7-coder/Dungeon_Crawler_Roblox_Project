@@ -36,7 +36,16 @@ local function createEmptyResult(wasParried: boolean, wasDodged: boolean): Comba
 	}
 end
 
+export type ChargeInterruptHandler = (
+	target: CombatTypes.Entity,
+	poiseBroken: boolean,
+	targetKilled: boolean,
+	finalDamage: number,
+	now: number?
+) -> ()
+
 local _clockOverride: (() -> number)? = nil
+local _chargeInterruptHandler: ChargeInterruptHandler? = nil
 
 local function getNow(now: number?): number
 	if now ~= nil then
@@ -52,6 +61,11 @@ local DamagePipeline = {}
 
 function DamagePipeline:SetClock(clockFn: (() -> number)?): ()
 	_clockOverride = clockFn
+end
+
+-- Registered once by WeaponComboEngine to enforce ChargeM2 InterruptPolicy without cyclic requires.
+function DamagePipeline:SetChargeInterruptHandler(handler: ChargeInterruptHandler?): ()
+	_chargeInterruptHandler = handler
 end
 
 function DamagePipeline:ApplyDamage(
@@ -164,6 +178,10 @@ function DamagePipeline:ApplyDamage(
 	local poiseBroken = false
 	if not targetKilled and packet.PoiseDamage > 0 then
 		poiseBroken = DefenseService:ApplyPoiseDamage(target, packet.PoiseDamage, currentTime)
+	end
+
+	if _chargeInterruptHandler ~= nil then
+		_chargeInterruptHandler(target, poiseBroken, targetKilled, finalDamage, currentTime)
 	end
 
 	local result: CombatTypes.DamageResult = {

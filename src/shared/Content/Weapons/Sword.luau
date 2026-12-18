@@ -105,6 +105,22 @@ local Sword: ContentTypes.WeaponDef = {
 		VfxKey = "Sword_GuardBreak_Shock",
 		SfxKey = "Sword_GuardBreak",
 	},
+	ChargeM2 = {
+		MaxChargeSeconds = 0.85,
+		InterruptPolicy = "PoiseBreakOnly",
+		AllowDashCancel = true,
+		MoveSpeedMultiplier = 0.45,
+		Tiers = { 0.5, 1.0 },
+		DamageMultMin = 1.0,
+		DamageMultMax = 1.75,
+		PoiseMultMin = 1.0,
+		PoiseMultMax = 1.6,
+		ChargeAnimKey = "Sword_M2_Charge",
+		ReleaseAnimKey = "Sword_M2_GuardBreak",
+		ChargeColorStart = Color3.fromRGB(210, 224, 245),
+		ChargeColorMax = Color3.fromRGB(255, 204, 86),
+		ChargeVfxStyle = "Sword_Charge",
+	},
 	OnM2Cast = function(context: CombatTypes.ActionContext, api: CombatTypes.CombatAPI): ()
 		local hitbox: CombatTypes.HitboxSpec = if context.Hitbox ~= nil
 			then context.Hitbox

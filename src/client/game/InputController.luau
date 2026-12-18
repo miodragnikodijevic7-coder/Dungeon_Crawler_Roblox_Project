@@ -13,7 +13,7 @@ local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
 
 local UiModalState = require(script.Parent.Presentation.UiModalState)
 
-export type ClientCombatIntent = "M1" | "M2" | "Dash" | "Parry" | "Scroll1" | "Scroll2"
+export type ClientCombatIntent = "M1" | "M2" | "M2Start" | "M2Release" | "Dash" | "Parry" | "Scroll1" | "Scroll2"
 
 export type IntentPayload = {
 	Origin: CFrame?,
@@ -26,6 +26,10 @@ local MOVE_DIRECTION_THRESHOLD = 0.1
 local YAW_ALIGNED_DOT_THRESHOLD = 0.995
 
 local _inputConn: RBXScriptConnection? = nil
+local _inputEndedConn: RBXScriptConnection? = nil
+local _focusReleasedConn: RBXScriptConnection? = nil
+local _modalUnsub: (() -> ())? = nil
+local _isHoldingM2 = false
 local _combatIntentRemote: RemoteEvent? = nil
 
 local function flattenXZ(vec: Vector3): Vector3
@@ -39,6 +43,8 @@ end
 local function shouldSnapFacing(intent: ClientCombatIntent): boolean
 	return intent == "M1"
 		or intent == "M2"
+		or intent == "M2Start"
+		or intent == "M2Release"
 		or intent == "Scroll1"
 		or intent == "Scroll2"
 		or intent == "Dash"
@@ -131,6 +137,14 @@ function InputController:SendIntent(intent: ClientCombatIntent, payloadOverride:
 	remote:FireServer(intent, payload)
 end
 
+local function releaseM2IfHeld(): ()
+	if not _isHoldingM2 then
+		return
+	end
+	_isHoldingM2 = false
+	InputController:SendIntent("M2Release")
+end
+
 function InputController:Start(): ()
 	if _inputConn ~= nil then
 		return
@@ -146,7 +160,10 @@ function InputController:Start(): ()
 		if input.UserInputType == Enum.UserInputType.MouseButton1 then
 			InputController:SendIntent("M1")
 		elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
-			InputController:SendIntent("M2")
+			if not _isHoldingM2 then
+				_isHoldingM2 = true
+				InputController:SendIntent("M2Start")
+			end
 		elseif input.KeyCode == Enum.KeyCode.Q then
 			InputController:SendIntent("Dash")
 		elseif input.KeyCode == Enum.KeyCode.F then
@@ -157,13 +174,43 @@ function InputController:Start(): ()
 			InputController:SendIntent("Scroll2")
 		end
 	end)
+
+	_inputEndedConn = UserInputService.InputEnded:Connect(function(input: InputObject, _gameProcessedEvent: boolean)
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			releaseM2IfHeld()
+		end
+	end)
+
+	_focusReleasedConn = UserInputService.WindowFocusReleased:Connect(function()
+		releaseM2IfHeld()
+	end)
+
+	_modalUnsub = UiModalState:OnChanged(function(anyOpen: boolean)
+		if anyOpen then
+			releaseM2IfHeld()
+		end
+	end)
 end
 
 function InputController:Stop(): ()
+	releaseM2IfHeld()
 	if _inputConn ~= nil then
 		_inputConn:Disconnect()
 		_inputConn = nil
 	end
+	if _inputEndedConn ~= nil then
+		_inputEndedConn:Disconnect()
+		_inputEndedConn = nil
+	end
+	if _focusReleasedConn ~= nil then
+		_focusReleasedConn:Disconnect()
+		_focusReleasedConn = nil
+	end
+	if _modalUnsub ~= nil then
+		_modalUnsub()
+		_modalUnsub = nil
+	end
+	_isHoldingM2 = false
 end
 
 return InputController

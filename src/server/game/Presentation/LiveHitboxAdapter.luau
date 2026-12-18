@@ -36,7 +36,7 @@ type ActiveMeleeSwing = {
 	Token: number,
 	Cancelled: boolean,
 	Completed: boolean,
-	Hitbox: VendorHitbox?,
+	Hitboxes: { VendorHitbox },
 	OnComplete: ((cancelled: boolean) -> ())?,
 }
 
@@ -55,6 +55,9 @@ type ActiveProjectile = {
 	Speed: number,
 	Range: number,
 	Traveled: number,
+	Elapsed: number,
+	MaxLifetime: number,
+	UseLifetime: boolean,
 	CurrentPos: Vector3,
 	PendingExpire: boolean,
 	Finished: boolean,
@@ -77,7 +80,9 @@ local MIN_PROJECTILE_SWEEP_RADIUS = 2.25 -- minimum Spherecast radius for ranged
 
 local _entityModelsById: { [string]: Model } = {}
 local _weaponModelsById: { [string]: Model } = {}
+local _weaponModelsLeftById: { [string]: Model } = {}
 local _cachedHitboxesByEntityId: { [string]: CachedHitboxEntry } = {}
+local _cachedHitboxesLeftByEntityId: { [string]: CachedHitboxEntry } = {}
 local _activeMeleeByEntityId: { [string]: ActiveMeleeSwing } = {}
 local _pendingWindupsByEntityId: { [string]: { PendingWindup } } = {}
 local _activeProjectiles: { ActiveProjectile } = {}
@@ -116,12 +121,15 @@ local function countSegments(hitbox: VendorHitbox): number
 	return count
 end
 
-local function destroyCachedHitbox(entityId: string): ()
-	local entry = _cachedHitboxesByEntityId[entityId]
+local function destroyCachedHitboxInMap(
+	cacheMap: { [string]: CachedHitboxEntry },
+	entityId: string
+): ()
+	local entry = cacheMap[entityId]
 	if entry == nil then
 		return
 	end
-	_cachedHitboxesByEntityId[entityId] = nil
+	cacheMap[entityId] = nil
 	if entry.Hitbox.Active then
 		entry.Hitbox:HitStop()
 	end
@@ -130,8 +138,18 @@ local function destroyCachedHitbox(entityId: string): ()
 	end)
 end
 
-local function ensureCachedHitboxForModel(entityId: string, model: Model, isWeapon: boolean): VendorHitbox
-	local existing = _cachedHitboxesByEntityId[entityId]
+local function destroyCachedHitbox(entityId: string): ()
+	destroyCachedHitboxInMap(_cachedHitboxesByEntityId, entityId)
+	destroyCachedHitboxInMap(_cachedHitboxesLeftByEntityId, entityId)
+end
+
+local function ensureCachedHitboxInMap(
+	cacheMap: { [string]: CachedHitboxEntry },
+	entityId: string,
+	model: Model,
+	isWeapon: boolean
+): VendorHitbox
+	local existing = cacheMap[entityId]
 	if existing ~= nil and existing.Model == model then
 		if countSegments(existing.Hitbox) == 0 then
 			if isWeapon then
@@ -144,7 +162,7 @@ local function ensureCachedHitboxForModel(entityId: string, model: Model, isWeap
 		return existing.Hitbox
 	end
 
-	destroyCachedHitbox(entityId)
+	destroyCachedHitboxInMap(cacheMap, entityId)
 
 	local baseParams = RaycastParams.new()
 	baseParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -162,11 +180,15 @@ local function ensureCachedHitboxForModel(entityId: string, model: Model, isWeap
 		hitbox:Reconcile()
 	end
 
-	_cachedHitboxesByEntityId[entityId] = {
+	cacheMap[entityId] = {
 		Model = model,
 		Hitbox = hitbox,
 	}
 	return hitbox
+end
+
+local function ensureCachedHitboxForModel(entityId: string, model: Model, isWeapon: boolean): VendorHitbox
+	return ensureCachedHitboxInMap(_cachedHitboxesByEntityId, entityId, model, isWeapon)
 end
 
 local function resolveEntityFromInstance(hitInstance: Instance?): (CombatTypes.Entity?, Model?)
@@ -211,6 +233,7 @@ local function collectExcludeList(
 
 	addExclude(_entityModelsById[source.Id])
 	addExclude(_weaponModelsById[source.Id])
+	addExclude(_weaponModelsLeftById[source.Id])
 	if source.Player ~= nil then
 		addExclude(source.Player.Character)
 	end
@@ -228,6 +251,7 @@ local function collectExcludeList(
 			if candidate.Id ~= source.Id and candidate.Team == source.Team then
 				addExclude(_entityModelsById[candidate.Id])
 				addExclude(_weaponModelsById[candidate.Id])
+				addExclude(_weaponModelsLeftById[candidate.Id])
 				if candidate.Player ~= nil then
 					addExclude(candidate.Player.Character)
 				end
@@ -522,17 +546,24 @@ function LiveHitboxAdapter:BindEntityModel(entityId: string, model: Model, weapo
 	end
 end
 
-function LiveHitboxAdapter:BindWeaponModel(entityId: string, weaponModel: Model?): ()
+function LiveHitboxAdapter:BindWeaponModel(entityId: string, weaponModel: Model?, leftWeaponModel: Model?): ()
 	LiveHitboxAdapter:CancelEntityHitboxes(entityId)
 
 	if weaponModel == nil then
 		_weaponModelsById[entityId] = nil
-		destroyCachedHitbox(entityId)
-		return
+		destroyCachedHitboxInMap(_cachedHitboxesByEntityId, entityId)
+	else
+		_weaponModelsById[entityId] = weaponModel
+		ensureCachedHitboxInMap(_cachedHitboxesByEntityId, entityId, weaponModel, true)
 	end
 
-	_weaponModelsById[entityId] = weaponModel
-	ensureCachedHitboxForModel(entityId, weaponModel, true)
+	if leftWeaponModel == nil then
+		_weaponModelsLeftById[entityId] = nil
+		destroyCachedHitboxInMap(_cachedHitboxesLeftByEntityId, entityId)
+	else
+		_weaponModelsLeftById[entityId] = leftWeaponModel
+		ensureCachedHitboxInMap(_cachedHitboxesLeftByEntityId, entityId, leftWeaponModel, true)
+	end
 end
 
 function LiveHitboxAdapter:UnbindEntity(entityId: string): ()
@@ -540,6 +571,7 @@ function LiveHitboxAdapter:UnbindEntity(entityId: string): ()
 	destroyCachedHitbox(entityId)
 	_entityModelsById[entityId] = nil
 	_weaponModelsById[entityId] = nil
+	_weaponModelsLeftById[entityId] = nil
 end
 
 function LiveHitboxAdapter.CancelEntityHitboxes(_self: HitboxService.LiveAdapter, entityId: string): ()
@@ -557,13 +589,14 @@ function LiveHitboxAdapter.CancelEntityHitboxes(_self: HitboxService.LiveAdapter
 		end
 	end
 
-	-- Cancel any active melee swing immediately via hitbox:HitStop().
+	-- Cancel any active melee swing immediately via hitbox:HitStop() across all active hands.
 	local activeSwing = _activeMeleeByEntityId[entityId]
 	if activeSwing ~= nil then
 		activeSwing.Cancelled = true
-		local hitbox = activeSwing.Hitbox
-		if hitbox ~= nil and hitbox.Active then
-			hitbox:HitStop()
+		for _, hitbox in ipairs(activeSwing.Hitboxes) do
+			if hitbox.Active then
+				hitbox:HitStop()
+			end
 		end
 		finishMeleeSwingOnce(activeSwing, true)
 	end
@@ -663,38 +696,83 @@ function LiveHitboxAdapter:ResolveRangedLaunch(
 	return spawnPos, launchDir, bestTargetId
 end
 
--- HITBOX_SPEC.md Section 3: Melee sweep using cached ShapecastHitbox.
+-- HITBOX_SPEC.md Section 3: Melee sweep using cached per-hand ShapecastHitbox(es).
 function LiveHitboxAdapter.ExecuteMeleeWindow(
 	_self: HitboxService.LiveAdapter,
 	request: HitboxService.MeleeWindowRequest
 ): boolean
 	local source = request.Source
 	local entityId = source.Id
+	local activeHand: CombatTypes.ActiveHand = request.ActiveHand or "Right"
 
 	-- Cancel any stale swing on this entity before starting a new one.
 	LiveHitboxAdapter:CancelEntityHitboxes(entityId)
 
 	_swingSeq += 1
 	local swingToken = _swingSeq
-	local cachedEntry = _cachedHitboxesByEntityId[entityId]
-	local weaponModel = _weaponModelsById[entityId]
-	local entityModel = _entityModelsById[entityId]
-	local cachedHitbox: VendorHitbox? = if cachedEntry ~= nil then cachedEntry.Hitbox else nil
 
-	if cachedHitbox == nil then
-		if weaponModel ~= nil and weaponModel.Parent ~= nil then
-			cachedHitbox = ensureCachedHitboxForModel(entityId, weaponModel, true)
-		elseif entityModel ~= nil and entityModel.Parent ~= nil then
-			cachedHitbox = ensureCachedHitboxForModel(entityId, entityModel, false)
+	local function resolveHandHitboxes(): ({ VendorHitbox }, { Model })
+		local hitboxes: { VendorHitbox } = {}
+		local boundModels: { Model } = {}
+		local seenHb: { [VendorHitbox]: boolean } = {}
+
+		local function push(hb: VendorHitbox?, model: Model?): ()
+			if hb ~= nil and not seenHb[hb] then
+				seenHb[hb] = true
+				table.insert(hitboxes, hb)
+			end
+			if model ~= nil and table.find(boundModels, model) == nil then
+				table.insert(boundModels, model)
+			end
 		end
+
+		local rightEntry = _cachedHitboxesByEntityId[entityId]
+		local rightWeapon = _weaponModelsById[entityId]
+		local rightHb: VendorHitbox? = if rightEntry ~= nil then rightEntry.Hitbox else nil
+		if rightHb == nil then
+			if rightWeapon ~= nil and rightWeapon.Parent ~= nil then
+				rightHb = ensureCachedHitboxInMap(_cachedHitboxesByEntityId, entityId, rightWeapon, true)
+			end
+		end
+
+		local leftEntry = _cachedHitboxesLeftByEntityId[entityId]
+		local leftWeapon = _weaponModelsLeftById[entityId]
+		local leftHb: VendorHitbox? = if leftEntry ~= nil then leftEntry.Hitbox else nil
+		if leftHb == nil and leftWeapon ~= nil and leftWeapon.Parent ~= nil then
+			leftHb = ensureCachedHitboxInMap(_cachedHitboxesLeftByEntityId, entityId, leftWeapon, true)
+		end
+
+		if activeHand == "Left" then
+			if leftHb ~= nil then
+				push(leftHb, leftWeapon)
+			elseif rightHb ~= nil then
+				push(rightHb, rightWeapon)
+			end
+		elseif activeHand == "Both" then
+			push(rightHb, rightWeapon)
+			push(leftHb, leftWeapon)
+		else
+			push(rightHb, rightWeapon)
+		end
+
+		if #hitboxes == 0 then
+			local entityModel = _entityModelsById[entityId]
+			if entityModel ~= nil and entityModel.Parent ~= nil then
+				local rigHb = ensureCachedHitboxInMap(_cachedHitboxesByEntityId, entityId, entityModel, false)
+				push(rigHb, entityModel)
+			end
+		end
+
+		return hitboxes, boundModels
 	end
 
+	local initialHitboxes, _ = resolveHandHitboxes()
 	local swing: ActiveMeleeSwing = {
 		EntityId = entityId,
 		Token = swingToken,
 		Cancelled = false,
 		Completed = false,
-		Hitbox = cachedHitbox,
+		Hitboxes = initialHitboxes,
 		OnComplete = request.OnComplete,
 	}
 	_activeMeleeByEntityId[entityId] = swing
@@ -728,18 +806,12 @@ function LiveHitboxAdapter.ExecuteMeleeWindow(
 			return
 		end
 
-		-- Refresh cached hitbox reference in case model bound during windup.
-		local hitbox = swing.Hitbox
-		if hitbox == nil then
-			local latest = _cachedHitboxesByEntityId[entityId]
-			if latest ~= nil then
-				hitbox = latest.Hitbox
-				swing.Hitbox = hitbox
-			end
-		end
+		-- Refresh cached hitbox references in case weapon/rig model bound during windup.
+		local liveHitboxes, boundModels = resolveHandHitboxes()
+		swing.Hitboxes = liveHitboxes
 
 		-- Graceful fallback if entity has no 3D weapon/rig model in Workspace yet.
-		if hitbox == nil then
+		if #liveHitboxes == 0 then
 			for _ = 1, totalPasses do
 				local found = HitboxService:Query(source, request.Spec, request.Origin)
 				for _, target in ipairs(found) do
@@ -750,9 +822,10 @@ function LiveHitboxAdapter.ExecuteMeleeWindow(
 			return
 		end
 
-		local liveHitbox = hitbox :: VendorHitbox
-		if liveHitbox.Active then
-			liveHitbox:HitStop()
+		for _, hb in ipairs(liveHitboxes) do
+			if hb.Active then
+				hb:HitStop()
+			end
 		end
 
 		local swingParams = buildRaycastParams(source, includeAllies, nil)
@@ -761,6 +834,14 @@ function LiveHitboxAdapter.ExecuteMeleeWindow(
 		local hitEntityIds: { [string]: boolean } = {}
 		local hitsCount = 0
 		local swingActive = true
+
+		local function stopAllSwingHitboxes(): ()
+			for _, hb in ipairs(liveHitboxes) do
+				if hb.Active then
+					hb:HitStop()
+				end
+			end
+		end
 
 		local function tryRegisterHit(target: CombatTypes.Entity?, targetModel: Model?, hitPos: Vector3): ()
 			if not swingActive or swing.Cancelled then
@@ -777,9 +858,7 @@ function LiveHitboxAdapter.ExecuteMeleeWindow(
 			end
 			if maxTargets ~= nil and hitsCount >= maxTargets then
 				swingActive = false
-				if liveHitbox.Active then
-					liveHitbox:HitStop()
-				end
+				stopAllSwingHitboxes()
 				return
 			end
 			if maxReachCap ~= nil then
@@ -802,52 +881,59 @@ function LiveHitboxAdapter.ExecuteMeleeWindow(
 
 			if maxTargets ~= nil and hitsCount >= maxTargets then
 				swingActive = false
-				if liveHitbox.Active then
-					liveHitbox:HitStop()
-				end
+				stopAllSwingHitboxes()
 			end
 		end
 
-		-- 3. Stationary point-blank overlap safety check at initial blade pose.
-		local segments = liveHitbox:GetAllSegments()
-		for _, segment in pairs(segments) do
+		-- 3. Stationary point-blank overlap safety check at initial blade pose(s).
+		for _, liveHitbox in ipairs(liveHitboxes) do
 			if not swingActive then
 				break
 			end
-			local segInst: unknown = segment.Instance
-			if typeof(segInst) == "Instance" and (segInst :: Instance):IsA("Attachment") then
-				local att = segInst :: Attachment
-				local worldPos = att.WorldPosition
-				local rawRadius = att:GetAttribute("CastRadius")
-				local overlapRadius = if typeof(rawRadius) == "number" and rawRadius > 0
-					then rawRadius
-					else (request.Spec.Radius or 1.4)
-				local overlapping = Workspace:GetPartBoundsInRadius(worldPos, overlapRadius, overlapParams)
-				for _, part in ipairs(overlapping) do
-					if not swingActive then
-						break
-					end
-					local target, targetModel = resolveEntityFromInstance(part)
-					if target ~= nil then
-						tryRegisterHit(target, targetModel, part.Position)
+			local segments = liveHitbox:GetAllSegments()
+			for _, segment in pairs(segments) do
+				if not swingActive then
+					break
+				end
+				local segInst: unknown = segment.Instance
+				if typeof(segInst) == "Instance" and (segInst :: Instance):IsA("Attachment") then
+					local att = segInst :: Attachment
+					local worldPos = att.WorldPosition
+					local rawRadius = att:GetAttribute("CastRadius")
+					local overlapRadius = if typeof(rawRadius) == "number" and rawRadius > 0
+						then rawRadius
+						else (request.Spec.Radius or 1.4)
+					local overlapping = Workspace:GetPartBoundsInRadius(worldPos, overlapRadius, overlapParams)
+					for _, part in ipairs(overlapping) do
+						if not swingActive then
+							break
+						end
+						local target, targetModel = resolveEntityFromInstance(part)
+						if target ~= nil then
+							tryRegisterHit(target, targetModel, part.Position)
+						end
 					end
 				end
 			end
 		end
 
 		if swingActive then
-			local boundModel = _weaponModelsById[entityId] or _entityModelsById[entityId]
-			if boundModel ~= nil and boundModel.PrimaryPart ~= nil then
+			for _, boundModel in ipairs(boundModels) do
+				if not swingActive then
+					break
+				end
 				local primary = boundModel.PrimaryPart
-				local boxSize = primary.Size + Vector3.new(1.5, 1.5, 1.5)
-				local boxParts = Workspace:GetPartBoundsInBox(primary.CFrame, boxSize, overlapParams)
-				for _, part in ipairs(boxParts) do
-					if not swingActive then
-						break
-					end
-					local target, targetModel = resolveEntityFromInstance(part)
-					if target ~= nil then
-						tryRegisterHit(target, targetModel, part.Position)
+				if primary ~= nil then
+					local boxSize = primary.Size + Vector3.new(1.5, 1.5, 1.5)
+					local boxParts = Workspace:GetPartBoundsInBox(primary.CFrame, boxSize, overlapParams)
+					for _, part in ipairs(boxParts) do
+						if not swingActive then
+							break
+						end
+						local target, targetModel = resolveEntityFromInstance(part)
+						if target ~= nil then
+							tryRegisterHit(target, targetModel, part.Position)
+						end
 					end
 				end
 			end
@@ -859,38 +945,45 @@ function LiveHitboxAdapter.ExecuteMeleeWindow(
 			return
 		end
 
-		-- 4. Start ShapecastHitbox sweep with mandatory cleanCallbacks() inside OnStopped.
-		liveHitbox
-			:OnHit(function(raycastResult: RaycastResult, _segmentHit: VendorSegment)
-				if not swingActive or swing.Cancelled then
-					return
-				end
-				if isMeleeCancelledByState(source) then
-					swing.Cancelled = true
-					swingActive = false
-					liveHitbox:HitStop()
-					return
-				end
-				local target, targetModel = resolveEntityFromInstance(raycastResult.Instance)
-				if target ~= nil then
-					tryRegisterHit(target, targetModel, raycastResult.Position)
-				end
-			end)
-			:OnStopped(function(cleanCallbacks: unknown)
-				-- MANDATORY per HITBOX_SPEC.md: always clear callbacks on stop to prevent stacking.
-				if typeof(cleanCallbacks) == "function" then
-					(cleanCallbacks :: () -> ())()
-				end
-				swingActive = false
-				finishMeleeSwingOnce(swing, swing.Cancelled)
-			end)
-			:HitStart(activeSeconds, swingParams)
+		-- 4. Start ShapecastHitbox sweep(s) with mandatory cleanCallbacks() inside OnStopped.
+		local remainingToStop = #liveHitboxes
+		for _, liveHitbox in ipairs(liveHitboxes) do
+			liveHitbox
+				:OnHit(function(raycastResult: RaycastResult, _segmentHit: VendorSegment)
+					if not swingActive or swing.Cancelled then
+						return
+					end
+					if isMeleeCancelledByState(source) then
+						swing.Cancelled = true
+						swingActive = false
+						stopAllSwingHitboxes()
+						return
+					end
+					local target, targetModel = resolveEntityFromInstance(raycastResult.Instance)
+					if target ~= nil then
+						tryRegisterHit(target, targetModel, raycastResult.Position)
+					end
+				end)
+				:OnStopped(function(cleanCallbacks: unknown)
+					-- MANDATORY per HITBOX_SPEC.md: always clear callbacks on stop to prevent stacking.
+					if typeof(cleanCallbacks) == "function" then
+						(cleanCallbacks :: () -> ())()
+					end
+					remainingToStop -= 1
+					if remainingToStop <= 0 then
+						swingActive = false
+						finishMeleeSwingOnce(swing, swing.Cancelled)
+					end
+				end)
+				:HitStart(activeSeconds, swingParams)
+		end
 	end)
 
 	return true
 end
 
 -- HITBOX_SPEC.md Section 4: Y-ignored auto-pitch ranged projectile swept by ShapecastHitbox.
+-- Supports PierceEnemies, PierceWalls, LifetimeSeconds, FadeStartSeconds, VisualStyle, and wide Blockcast Width.
 function LiveHitboxAdapter.LaunchProjectile(
 	_self: HitboxService.LiveAdapter,
 	request: HitboxService.ProjectileLaunchRequest
@@ -929,12 +1022,26 @@ function LiveHitboxAdapter.LaunchProjectile(
 		local spawnPos, launchDir, lockedTargetId =
 			LiveHitboxAdapter:ResolveRangedLaunch(source, spec, request.Origin, nil)
 
+		local pierceEnemies = if request.PierceEnemies ~= nil then request.PierceEnemies else (spec.PierceEnemies == true)
+		local pierceWalls = if request.PierceWalls ~= nil then request.PierceWalls else (spec.PierceWalls == true)
+		local explicitLifetime = if request.LifetimeSeconds ~= nil then request.LifetimeSeconds else spec.LifetimeSeconds
+		local fadeStartSeconds = if request.FadeStartSeconds ~= nil then request.FadeStartSeconds else spec.FadeStartSeconds
+		local visualStyle = if request.VisualStyle ~= nil then request.VisualStyle else spec.VisualStyle
+		local width = if request.Width ~= nil then request.Width else spec.Width
+
 		local range = math.max(1, spec.Range or 30.0)
 		local speed = math.max(1, spec.ProjectileSpeed or 60.0)
 		local radius = math.max(spec.Radius or 1.5, MIN_PROJECTILE_SWEEP_RADIUS)
-		local maxLifetime = range / speed
+		local useLifetime = explicitLifetime ~= nil and explicitLifetime > 0
+		local maxLifetime = if useLifetime then (explicitLifetime :: number) else (range / speed)
+		local effectiveRange = if useLifetime then (speed * maxLifetime) else range
 		local includeAllies = spec.IncludeAllies == true
 		local maxTargets = spec.MaxTargets
+
+		local useWideBlockcast = visualStyle == "AirSlash" or (width ~= nil and width > 0)
+		local blockWidth = math.max(width or (radius * 2.4), radius * 2)
+		local blockHeight = math.max(radius * 1.4, 2.2)
+		local blockSize = Vector3.new(blockWidth, blockHeight, math.max(1.2, radius))
 
 		_projectileSeq += 1
 		local assetId = request.ProjectileId or "DefaultProjectile"
@@ -942,14 +1049,20 @@ function LiveHitboxAdapter.LaunchProjectile(
 
 		local carrierSpec: CombatTypes.HitboxSpec = {
 			Shape = spec.Shape,
-			Size = spec.Size,
+			Size = if useWideBlockcast then blockSize else spec.Size,
 			Radius = radius,
-			Range = range,
+			Range = effectiveRange,
 			AngleDegrees = spec.AngleDegrees,
 			ProjectileSpeed = speed,
 			Offset = spec.Offset,
 			MaxTargets = maxTargets,
 			IncludeAllies = includeAllies,
+			PierceEnemies = pierceEnemies,
+			PierceWalls = pierceWalls,
+			LifetimeSeconds = explicitLifetime,
+			FadeStartSeconds = fadeStartSeconds,
+			VisualStyle = visualStyle,
+			Width = width,
 		}
 		local carrier = AssetRegistry:GetProjectileModel(assetId, carrierSpec)
 		carrier.Name = runtimeId
@@ -963,15 +1076,20 @@ function LiveHitboxAdapter.LaunchProjectile(
 			return
 		end
 
-		-- Enforce minimum Spherecast sweep radius on all carrier DmgPoints (including custom models).
+		-- Configure carrier DmgPoints: wide Blockcast for AirSlash/Width, Spherecast minimum otherwise.
 		for _, desc in ipairs(carrier:GetDescendants()) do
 			if (desc:IsA("Attachment") or desc:IsA("Bone")) and (desc:HasTag("DmgPoint") or desc.Name == "DmgPoint") then
-				desc:SetAttribute("CastType", "Spherecast")
-				local existingRad = desc:GetAttribute("CastRadius")
-				local enforcedRad = if typeof(existingRad) == "number"
-					then math.max(existingRad, radius)
-					else radius
-				desc:SetAttribute("CastRadius", enforcedRad)
+				if useWideBlockcast then
+					desc:SetAttribute("CastType", "Blockcast")
+					desc:SetAttribute("CastSize", blockSize)
+				else
+					desc:SetAttribute("CastType", "Spherecast")
+					local existingRad = desc:GetAttribute("CastRadius")
+					local enforcedRad = if typeof(existingRad) == "number"
+						then math.max(existingRad, radius)
+						else radius
+					desc:SetAttribute("CastRadius", enforcedRad)
+				end
 			end
 		end
 
@@ -985,12 +1103,21 @@ function LiveHitboxAdapter.LaunchProjectile(
 
 		local hitbox = ShapecastHitbox.new(carrier, projParams)
 		hitbox:SetResolution(HITBOX_RESOLUTION)
-		hitbox:SetCastData({
-			CastType = "Spherecast",
-			Radius = radius,
-			Size = Vector3.new(radius * 2, radius * 2, radius * 2),
-			CFrame = CFrame.identity,
-		})
+		if useWideBlockcast then
+			hitbox:SetCastData({
+				CastType = "Blockcast",
+				Radius = radius,
+				Size = blockSize,
+				CFrame = CFrame.identity,
+			})
+		else
+			hitbox:SetCastData({
+				CastType = "Spherecast",
+				Radius = radius,
+				Size = Vector3.new(radius * 2, radius * 2, radius * 2),
+				CFrame = CFrame.identity,
+			})
+		end
 
 		local hitEntityIds: { [string]: boolean } = {}
 		local hitsCount = 0
@@ -1004,8 +1131,11 @@ function LiveHitboxAdapter.LaunchProjectile(
 			Hitbox = hitbox,
 			Direction = launchDir,
 			Speed = speed,
-			Range = range,
+			Range = effectiveRange,
 			Traveled = 0,
+			Elapsed = 0,
+			MaxLifetime = maxLifetime,
+			UseLifetime = useLifetime,
 			CurrentPos = spawnPos,
 			PendingExpire = false,
 			Finished = false,
@@ -1018,9 +1148,15 @@ function LiveHitboxAdapter.LaunchProjectile(
 			Origin = spawnPos,
 			Direction = launchDir,
 			Speed = speed,
-			Range = range,
+			Range = effectiveRange,
 			Radius = radius,
 			MaxLifetime = maxLifetime,
+			LifetimeSeconds = maxLifetime,
+			FadeStartSeconds = fadeStartSeconds,
+			VisualStyle = visualStyle,
+			Width = if useWideBlockcast then blockWidth else width,
+			PierceEnemies = pierceEnemies,
+			PierceWalls = pierceWalls,
 			AutoLockedTargetId = lockedTargetId,
 			VfxKey = request.VfxKey,
 			SfxKey = request.SfxKey,
@@ -1046,7 +1182,8 @@ function LiveHitboxAdapter.LaunchProjectile(
 
 			request.OnTargetHit(target, hitPos)
 
-			if maxTargets ~= nil and hitsCount >= maxTargets then
+			local shouldStopOnHit = (not pierceEnemies) and (maxTargets ~= nil and hitsCount >= maxTargets)
+			if shouldStopOnHit then
 				impacted = true
 				activeProj.Finished = true
 				PresentationBus:Emit("ProjectileImpact", {
@@ -1114,8 +1251,10 @@ function LiveHitboxAdapter.LaunchProjectile(
 			end
 		end
 
-		-- Point-blank safety check right at spawnPos for targets touching the caster/staff tip.
-		local startParts = Workspace:GetPartBoundsInRadius(spawnPos, radius, overlapParams)
+		-- Point-blank safety check right at spawnPos for targets touching the caster/weapon tip.
+		local startParts: { BasePart } = if useWideBlockcast
+			then Workspace:GetPartBoundsInBox(startCFrame, blockSize, overlapParams)
+			else Workspace:GetPartBoundsInRadius(spawnPos, radius, overlapParams)
 		for _, part in ipairs(startParts) do
 			if activeProj.Finished then
 				break
@@ -1143,6 +1282,9 @@ function LiveHitboxAdapter.LaunchProjectile(
 
 				if target ~= nil then
 					handleEntityHit(target, targetModel, raycastResult.Position, raycastResult.Normal)
+				elseif pierceWalls then
+					-- Pierce cleanly through walls, trees, and props without detonating.
+					appendFilterExclude(projParams, hitPart)
 				elseif hitPart.CanCollide and not isNonBlockingFloorOrLedgeHit(hitPart, raycastResult.Normal, hasLockedTarget) then
 					-- Solid wall / blocking obstacle hit despawns projectile cleanly.
 					impacted = true
@@ -1196,8 +1338,15 @@ function LiveHitboxAdapter:Step(dt: number): ()
 			continue
 		end
 
-		local remaining = math.max(0, proj.Range - proj.Traveled)
-		local stepDist = math.min(proj.Speed * dt, remaining)
+		proj.Elapsed += dt
+		local stepDist: number
+		if proj.UseLifetime then
+			stepDist = proj.Speed * dt
+		else
+			local remaining = math.max(0, proj.Range - proj.Traveled)
+			stepDist = math.min(proj.Speed * dt, remaining)
+		end
+
 		if stepDist > 0 then
 			proj.CurrentPos += proj.Direction * stepDist
 			proj.Traveled += stepDist
@@ -1206,8 +1355,12 @@ function LiveHitboxAdapter:Step(dt: number): ()
 			end
 		end
 
-		-- Allow one final PostSimulation tick so ShapecastHitbox sweeps to the exact Range tip.
-		if proj.Traveled >= proj.Range - 1e-3 then
+		-- Allow one final PostSimulation tick so ShapecastHitbox sweeps to the exact Range/Lifetime tip.
+		if proj.UseLifetime then
+			if proj.Elapsed >= proj.MaxLifetime - 1e-3 then
+				proj.PendingExpire = true
+			end
+		elseif proj.Traveled >= proj.Range - 1e-3 then
 			proj.PendingExpire = true
 		end
 	end
@@ -1221,7 +1374,10 @@ function LiveHitboxAdapter:Reset(): ()
 		LiveHitboxAdapter:CancelEntityHitboxes(entityId)
 	end
 	for entityId in pairs(_cachedHitboxesByEntityId) do
-		destroyCachedHitbox(entityId)
+		destroyCachedHitboxInMap(_cachedHitboxesByEntityId, entityId)
+	end
+	for entityId in pairs(_cachedHitboxesLeftByEntityId) do
+		destroyCachedHitboxInMap(_cachedHitboxesLeftByEntityId, entityId)
 	end
 
 	local projSnapshot = table.clone(_activeProjectiles)
@@ -1241,6 +1397,7 @@ function LiveHitboxAdapter:Reset(): ()
 	table.clear(_activeProjectiles)
 	table.clear(_entityModelsById)
 	table.clear(_weaponModelsById)
+	table.clear(_weaponModelsLeftById)
 	table.clear(_extraIgnoredInstances)
 end
 

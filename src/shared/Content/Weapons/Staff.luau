@@ -106,6 +106,20 @@ local Staff: ContentTypes.WeaponDef = {
 		Range = 26.0,
 		Radius = 3.5,
 		ProjectileSpeed = M2_ORB_SPEED,
+		VisualStyle = "Orb",
+	},
+	M2Projectile = {
+		Spec = {
+			Shape = "Projectile",
+			Range = 26.0,
+			Radius = 3.5,
+			ProjectileSpeed = M2_ORB_SPEED,
+			VisualStyle = "Orb",
+		},
+		ProjectileId = "Staff_M2",
+		VfxKey = "Staff_AetherOrb_Slow",
+		SfxKey = "Staff_Orb_Launch",
+		VisualStyle = "Orb",
 	},
 	M2Presentation = {
 		AnimKey = "Staff_M2_AetherOrb",

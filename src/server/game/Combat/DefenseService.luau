@@ -47,6 +47,12 @@ local _stateByEntityId: { [string]: EntityDefenseState } = {}
 local _defaultParryWindup = DEFAULT_PARRY_WINDUP_SECONDS
 local _clockOverride: (() -> number)? = nil
 
+export type ChargeCanCancelHandler = (entity: CombatTypes.Entity, reason: string) -> boolean
+export type ChargeCancelHandler = (entity: CombatTypes.Entity, reason: string, now: number?) -> boolean
+
+local _chargeCanCancelHandler: ChargeCanCancelHandler? = nil
+local _chargeCancelHandler: ChargeCancelHandler? = nil
+
 local function getNow(now: number?): number
 	if now ~= nil then
 		return now
@@ -137,6 +143,15 @@ end
 
 function DefenseService:SetDefaultParryWindup(seconds: number): ()
 	_defaultParryWindup = math.max(0, seconds)
+end
+
+-- Registered once by WeaponComboEngine to coordinate Dash/Parry/PoiseBreak charge cancellation without cyclic requires.
+function DefenseService:SetChargeCancelHandlers(
+	canCancelHandler: ChargeCanCancelHandler?,
+	cancelHandler: ChargeCancelHandler?
+): ()
+	_chargeCanCancelHandler = canCancelHandler
+	_chargeCancelHandler = cancelHandler
 end
 
 function DefenseService:PruneExpiredShields(entity: CombatTypes.Entity, now: number?): number
@@ -422,6 +437,9 @@ function DefenseService:ApplyPoiseDamage(
 	if StatusEffectService:HasStatus(target, "HyperArmor", currentTime) then
 		return false
 	end
+	if _chargeCanCancelHandler ~= nil and not _chargeCanCancelHandler(target, "PoiseBreak") then
+		return false
+	end
 
 	local prevPoise = target.Poise
 	target.Poise = math.max(0, prevPoise - poiseDamage)
@@ -434,6 +452,10 @@ function DefenseService:ApplyPoiseDamage(
 
 		target.CombatState = "Staggered"
 		state.StaggerEndsAt = currentTime + DEFAULT_STAGGER_SECONDS
+
+		if _chargeCancelHandler ~= nil then
+			_chargeCancelHandler(target, "PoiseBreak", currentTime)
+		end
 
 		PresentationBus:Emit("PoiseBreak", {
 			EntityId = target.Id,
@@ -480,6 +502,10 @@ function DefenseService:TryDash(
 		return false, nil, "OnCooldown"
 	end
 
+	if _chargeCanCancelHandler ~= nil and not _chargeCanCancelHandler(entity, "DashCancel") then
+		return false, nil, "ChargeCancelBlocked"
+	end
+
 	local dir = resolveDashDirection(entity, direction)
 	local ctx: CombatTypes.DashContext = {
 		Entity = entity,
@@ -520,6 +546,11 @@ function DefenseService:TryDash(
 	-- Cancel active parry if dashing out of it.
 	if state.ParryPhase == "Windup" or state.ParryPhase == "Active" then
 		clearParryTimers(state)
+	end
+
+	-- Cancel active M2 charge cleanly on Dash (without consuming M2 cooldown).
+	if _chargeCancelHandler ~= nil then
+		_chargeCancelHandler(entity, "DashCancel", currentTime)
 	end
 
 	entity.CFrame = entity.CFrame + (finalDir * distance)
@@ -577,6 +608,10 @@ function DefenseService:StartParry(
 		return false, nil, "OnCooldown"
 	end
 
+	if _chargeCanCancelHandler ~= nil and not _chargeCanCancelHandler(entity, "ParryCancel") then
+		return false, nil, "ChargeCancelBlocked"
+	end
+
 	local ctx: CombatTypes.ParryContext = {
 		Defender = entity,
 		Attacker = nil,
@@ -613,6 +648,11 @@ function DefenseService:StartParry(
 		else _defaultParryWindup
 	local window = math.max(0, ctx.WindowSeconds)
 	local failLockout = CombatConstants.Parry.FailLockoutSeconds
+
+	-- Cancel active M2 charge cleanly on Parry (without consuming M2 cooldown).
+	if _chargeCancelHandler ~= nil then
+		_chargeCancelHandler(entity, "ParryCancel", currentTime)
+	end
 
 	local state = getOrCreateState(entity)
 	state.ActiveParry = ctx

@@ -8,6 +8,7 @@
 local ContentProvider = game:GetService("ContentProvider")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local SoundService = game:GetService("SoundService")
 local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
@@ -16,6 +17,9 @@ local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
 
 local ENABLE_PROCEDURAL_PLACEHOLDER_SFX = true
 local MAX_CONCURRENT_SYNTH_VOICES = 6
+local CHARGE_PITCH_START = 0.85
+local CHARGE_PITCH_MAX = 1.45
+local CHARGE_SYNTH_BASE_HZ = 210
 
 export type SfxCategory = "Swing" | "Hit" | "Crit" | "Parry" | "Dash" | "Cast" | "Impact" | "EnemyHit"
 
@@ -70,6 +74,12 @@ local SFX_REGISTRY: { [string]: SfxEntry } = {
 	Knife_Swipe_5 = makeSfx(0.68, 0.96, 1.06),
 	Knife_Crit_Rend = makeSfx(0.82, 0.95, 1.05),
 	Knife_Lunge = makeSfx(0.70, 0.98, 1.08),
+
+	-- Charge M2
+	M2_ChargeLoop = makeSfx(0.45, 0.85, 0.85),
+	M2_ChargeTier = makeSfx(0.68, 1.05, 1.15),
+	M2_Release = makeSfx(0.80, 0.92, 1.04),
+	M2_ChargeCancel = makeSfx(0.42, 0.72, 0.82),
 
 	-- Defense, Status & Core Feedback
 	Dash_Whoosh = makeSfx(0.62, 0.95, 1.08),
@@ -143,13 +153,26 @@ local ELEMENT_PITCH_MULT: { [string]: number } = {
 }
 table.freeze(ELEMENT_PITCH_MULT)
 
+type ActiveChargeLoop = {
+	EntityId: string,
+	StartedAt: number,
+	MaxChargeSeconds: number,
+	Sound: Sound?,
+	Osc: Instance?,
+	Fader: AudioFader?,
+	Wires: { Wire },
+	BaseHz: number,
+}
+
 local _running = false
 local _presentationConn: RBXScriptConnection? = nil
+local _heartbeatConn: RBXScriptConnection? = nil
 local _synthOutput: AudioDeviceOutput? = nil
 local _synthContainer: Folder? = nil
 local _synthChecked = false
 local _synthAvailable = false
 local _activeSynthVoices = 0
+local _activeChargeLoopsByEntityId: { [string]: ActiveChargeLoop } = {}
 
 local function preloadRegisteredSounds(): ()
 	local instances: { Instance } = {}
@@ -532,21 +555,208 @@ local function playSfx(
 	sound:Destroy()
 end
 
+local function stopChargeLoop(entityId: string): ()
+	local loop = _activeChargeLoopsByEntityId[entityId]
+	if loop == nil then
+		return
+	end
+	_activeChargeLoopsByEntityId[entityId] = nil
+
+	if loop.Sound ~= nil then
+		pcall(function()
+			loop.Sound:Stop()
+		end)
+		if loop.Sound.Parent ~= nil then
+			loop.Sound:Destroy()
+		end
+	end
+	for _, w in ipairs(loop.Wires) do
+		if w.Parent ~= nil then
+			w:Destroy()
+		end
+	end
+	if loop.Fader ~= nil and loop.Fader.Parent ~= nil then
+		loop.Fader:Destroy()
+	end
+	if loop.Osc ~= nil and loop.Osc.Parent ~= nil then
+		loop.Osc:Destroy()
+	end
+end
+
+local function startChargeLoop(entityId: string, maxChargeSeconds: number, sfxKey: string): ()
+	stopChargeLoop(entityId)
+
+	local safeMax = math.max(0.1, maxChargeSeconds)
+	local entry = SFX_REGISTRY[sfxKey] or SFX_REGISTRY["M2_ChargeLoop"]
+	if entry ~= nil and entry.SoundId ~= "" then
+		local sound = Instance.new("Sound")
+		sound.Name = "Sfx_ChargeLoop_" .. entityId
+		sound.SoundId = entry.SoundId
+		sound.Volume = entry.Volume
+		sound.Looped = true
+		sound.PlaybackSpeed = CHARGE_PITCH_START
+		sound.RollOffMaxDistance = 75
+
+		local parentPart = findEntityRootPart(entityId)
+		sound.Parent = parentPart or SoundService
+		sound:Play()
+
+		_activeChargeLoopsByEntityId[entityId] = {
+			EntityId = entityId,
+			StartedAt = os.clock(),
+			MaxChargeSeconds = safeMax,
+			Sound = sound,
+			Osc = nil,
+			Fader = nil,
+			Wires = {},
+			BaseHz = CHARGE_SYNTH_BASE_HZ,
+		}
+		return
+	end
+
+	-- Safe procedural Audio API fallback for looping charge tone.
+	if not ENABLE_PROCEDURAL_PLACEHOLDER_SFX then
+		return
+	end
+	local output, container = ensureProceduralSynthOutput()
+	if output == nil or container == nil then
+		return
+	end
+
+	local ok = pcall(function()
+		local osc = createDynamicInstance("AudioOscillator")
+		if osc == nil then
+			return
+		end
+		local fader = Instance.new("AudioFader")
+		fader.Volume = 0.08
+		fader.Parent = container
+
+		osc.Parent = container
+		local oscProps = (osc :: unknown) :: { [string]: unknown }
+		pcall(function()
+			oscProps["Frequency"] = CHARGE_SYNTH_BASE_HZ * CHARGE_PITCH_START
+		end)
+		pcall(function()
+			oscProps["Waveform"] = "Triangle"
+		end)
+
+		local wire1 = Instance.new("Wire")
+		wire1.SourceInstance = osc
+		wire1.TargetInstance = fader
+		wire1.Parent = fader
+
+		local wire2 = Instance.new("Wire")
+		wire2.SourceInstance = fader
+		wire2.TargetInstance = output
+		wire2.Parent = fader
+
+		_activeChargeLoopsByEntityId[entityId] = {
+			EntityId = entityId,
+			StartedAt = os.clock(),
+			MaxChargeSeconds = safeMax,
+			Sound = nil,
+			Osc = osc,
+			Fader = fader,
+			Wires = { wire1, wire2 },
+			BaseHz = CHARGE_SYNTH_BASE_HZ,
+		}
+	end)
+	if not ok then
+		stopChargeLoop(entityId)
+	end
+end
+
+local function stepChargeLoops(_dt: number): ()
+	if next(_activeChargeLoopsByEntityId) == nil then
+		return
+	end
+	local now = os.clock()
+	for entityId, loop in pairs(table.clone(_activeChargeLoopsByEntityId)) do
+		local ratio = math.clamp((now - loop.StartedAt) / loop.MaxChargeSeconds, 0, 1)
+		local speed = CHARGE_PITCH_START + (CHARGE_PITCH_MAX - CHARGE_PITCH_START) * ratio
+		if loop.Sound ~= nil then
+			if loop.Sound.Parent == nil then
+				stopChargeLoop(entityId)
+			else
+				loop.Sound.PlaybackSpeed = speed
+			end
+		elseif loop.Osc ~= nil then
+			if loop.Osc.Parent == nil then
+				stopChargeLoop(entityId)
+			else
+				local oscProps = (loop.Osc :: unknown) :: { [string]: unknown }
+				pcall(function()
+					oscProps["Frequency"] = loop.BaseHz * speed
+				end)
+				if loop.Fader ~= nil and loop.Fader.Parent ~= nil then
+					loop.Fader.Volume = 0.06 + 0.10 * ratio
+				end
+			end
+		end
+	end
+end
+
 local function handlePresentationEvent(eventType: unknown, rawPayload: unknown): ()
 	if typeof(rawPayload) ~= "table" then
 		return
 	end
 	local payload = rawPayload :: { [string]: unknown }
-	local sfxKey = payload["SfxKey"]
-	if typeof(sfxKey) ~= "string" or sfxKey == "" then
-		return
-	end
-
 	local eventTypeStr = if typeof(eventType) == "string" then eventType else nil
 	local rawEntityId = payload["EntityId"] or payload["TargetId"] or payload["DefenderId"] or payload["SourceId"]
 	local entityId = if typeof(rawEntityId) == "string" then rawEntityId else nil
 	local rawPos = payload["Position"] or payload["Origin"]
 	local worldPos = if typeof(rawPos) == "Vector3" then rawPos :: Vector3 else nil
+
+	if eventTypeStr == "M2ChargeStart" and entityId ~= nil then
+		local maxCharge = if typeof(payload["MaxChargeSeconds"]) == "number" then payload["MaxChargeSeconds"] :: number else 0.85
+		local key = if typeof(payload["SfxKey"]) == "string" then payload["SfxKey"] :: string else "M2_ChargeLoop"
+		startChargeLoop(entityId, maxCharge, key)
+		return
+	elseif eventTypeStr == "M2ChargeCancel" and entityId ~= nil then
+		stopChargeLoop(entityId)
+		playSfx("M2_ChargeCancel", entityId, worldPos, eventTypeStr, payload)
+		return
+	elseif eventTypeStr == "M2ChargeTier" and entityId ~= nil then
+		playSfx("M2_ChargeTier", entityId, worldPos, eventTypeStr, payload)
+		return
+	elseif eventTypeStr == "WeaponM2" and entityId ~= nil then
+		stopChargeLoop(entityId)
+		local chargeRatio = payload["ChargeRatio"]
+		if typeof(chargeRatio) == "number" then
+			local key = if typeof(payload["SfxKey"]) == "string" then payload["SfxKey"] :: string else "M2_Release"
+			local volScale = 0.85 + 0.35 * math.clamp(chargeRatio :: number, 0, 1)
+			local entry = SFX_REGISTRY[key] or SFX_REGISTRY["M2_Release"]
+			if entry ~= nil and entry.SoundId ~= "" then
+				local sound = Instance.new("Sound")
+				sound.Name = "Sfx_" .. key
+				sound.SoundId = entry.SoundId
+				sound.Volume = math.clamp(entry.Volume * volScale, 0.1, 1.0)
+				sound.PlaybackSpeed = 0.92 + 0.24 * math.clamp(chargeRatio :: number, 0, 1)
+				local parentPart = findEntityRootPart(entityId)
+				sound.RollOffMaxDistance = 75
+				sound.Parent = parentPart or SoundService
+				sound:Play()
+				sound.Ended:Connect(function()
+					sound:Destroy()
+				end)
+			else
+				playProceduralPlaceholder(resolveCategory(key, eventTypeStr, payload), resolveElementFromHints(key, payload), volScale)
+			end
+			return
+		end
+	elseif (eventTypeStr == "DashStart" or eventTypeStr == "ParryStart" or eventTypeStr == "PoiseBreak" or eventTypeStr == "EntityKilled") and entityId ~= nil then
+		stopChargeLoop(entityId)
+	elseif eventTypeStr == "ArenaLoaded" then
+		for id in pairs(table.clone(_activeChargeLoopsByEntityId)) do
+			stopChargeLoop(id)
+		end
+	end
+
+	local sfxKey = payload["SfxKey"]
+	if typeof(sfxKey) ~= "string" or sfxKey == "" then
+		return
+	end
 
 	playSfx(sfxKey, entityId, worldPos, eventTypeStr, payload)
 end
@@ -575,6 +785,7 @@ function SfxRouter:Start(): ()
 
 	local gameRemotes = Remotes.GetGameRemotes()
 	_presentationConn = gameRemotes.PresentationEvent.OnClientEvent:Connect(handlePresentationEvent)
+	_heartbeatConn = RunService.Heartbeat:Connect(stepChargeLoops)
 end
 
 function SfxRouter:Stop(): ()
@@ -586,6 +797,13 @@ function SfxRouter:Stop(): ()
 	if _presentationConn ~= nil then
 		_presentationConn:Disconnect()
 		_presentationConn = nil
+	end
+	if _heartbeatConn ~= nil then
+		_heartbeatConn:Disconnect()
+		_heartbeatConn = nil
+	end
+	for id in pairs(table.clone(_activeChargeLoopsByEntityId)) do
+		stopChargeLoop(id)
 	end
 	if _synthContainer ~= nil and _synthContainer.Parent ~= nil then
 		_synthContainer:Destroy()

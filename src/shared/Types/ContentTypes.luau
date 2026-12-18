@@ -38,6 +38,25 @@ export type RuneHookBinder = (
 	tier: number
 ) -> { CombatTypes.DisconnectHandle }
 
+export type ChargeM2Config = {
+	MaxChargeSeconds: number,
+	MinChargeSeconds: number?,
+	AutoReleaseAtMax: boolean?,
+	InterruptPolicy: CombatTypes.ChargeInterruptPolicy?,
+	AllowDashCancel: boolean?,
+	MoveSpeedMultiplier: number?,
+	Tiers: { number }?,
+	DamageMultMin: number?,
+	DamageMultMax: number?,
+	PoiseMultMin: number?,
+	PoiseMultMax: number?,
+	ChargeAnimKey: string?,
+	ReleaseAnimKey: string?,
+	ChargeColorStart: Color3?,
+	ChargeColorMax: Color3?,
+	ChargeVfxStyle: string?,
+}
+
 export type WeaponDef = {
 	Id: string,
 	PackId: string,
@@ -51,6 +70,7 @@ export type WeaponDef = {
 	Presentation: CombatTypes.PresentationKeys?,
 	VfxCue: CombatTypes.VfxCueSpec?,
 	IsStarter: boolean?,
+	WieldMode: CombatTypes.WieldMode?,
 	BaseDamage: number,
 	ComboSteps: { CombatTypes.ComboStepDef },
 	M2ManaCost: number,
@@ -58,8 +78,11 @@ export type WeaponDef = {
 	M2DamageMult: number?,
 	M2PoiseDamage: number?,
 	M2Hitbox: CombatTypes.HitboxSpec,
+	M2Projectile: CombatTypes.DeclarativeProjectileSpec?,
 	M2Presentation: CombatTypes.PresentationKeys,
+	ChargeM2: ChargeM2Config?,
 	OnM2Cast: ((context: CombatTypes.ActionContext, api: CombatTypes.CombatAPI) -> ())?,
+	OnM2Release: ((ctx: CombatTypes.AbilityContext, chargeRatio: number, tierIndex: number) -> ())?,
 	CriticalDamageMult: number,
 	CriticalCooldown: number?,
 	CriticalHitbox: CombatTypes.HitboxSpec,

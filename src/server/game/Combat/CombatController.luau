@@ -27,7 +27,7 @@ local WeaponComboEngine = require(script.Parent.WeaponComboEngine)
 
 local ScrollService = require(script.Parent.Parent.Systems.ScrollService)
 
-export type CombatIntentKind = "M1" | "M2" | "Dash" | "Parry" | "Scroll1" | "Scroll2"
+export type CombatIntentKind = "M1" | "M2" | "M2Start" | "M2Release" | "Dash" | "Parry" | "Scroll1" | "Scroll2"
 
 export type CombatIntentPayload = {
 	Origin: CFrame?,
@@ -58,6 +58,8 @@ export type InitOptions = {
 local VALID_INTENTS: { [string]: boolean } = {
 	M1 = true,
 	M2 = true,
+	M2Start = true,
+	M2Release = true,
 	Dash = true,
 	Parry = true,
 	Scroll1 = true,
@@ -356,10 +358,19 @@ function CombatController:EquipWeapon(entity: CombatTypes.Entity, weaponId: stri
 	return WeaponComboEngine:EquipWeapon(entity, weaponId, api)
 end
 
+function CombatController:IsChargingM2(entity: CombatTypes.Entity, now: number?): boolean
+	return WeaponComboEngine:IsChargingM2(entity, now)
+end
+
+function CombatController:GetChargeMoveSpeedMultiplier(entity: CombatTypes.Entity, now: number?): number
+	return WeaponComboEngine:GetChargeMoveSpeedMultiplier(entity, now)
+end
+
 function CombatController:Tick(dt: number, now: number?): ()
 	local currentTime = getNow(now)
 	runWithScopedNow(currentTime, function()
 		DefenseService:Step(currentTime)
+		WeaponComboEngine:Tick(dt, currentTime)
 		StatusEffectService:Tick(dt, currentTime)
 		CombatScheduler:Tick(dt, currentTime)
 		MotionService:Tick(dt, currentTime)
@@ -407,6 +418,44 @@ function CombatController:HandleIntent(
 				entity,
 				if payload ~= nil then payload.Origin else nil,
 				currentTime,
+				targetPosition
+			)
+			result = {
+				Accepted = res.Success,
+				Intent = intent,
+				Reason = res.Reason,
+				Data = res,
+			}
+		elseif intent == "M2Start" then
+			local canCastM2, m2BlockReason = DefenseService:CanPerformAction(entity, currentTime, "M2")
+			if not canCastM2 then
+				result = {
+					Accepted = false,
+					Intent = intent,
+					Reason = m2BlockReason,
+					Data = nil,
+				}
+			else
+				local res = WeaponComboEngine:StartM2Charge(
+					entity,
+					if payload ~= nil then payload.Origin else nil,
+					currentTime,
+					api,
+					targetPosition
+				)
+				result = {
+					Accepted = res.Success,
+					Intent = intent,
+					Reason = res.Reason,
+					Data = res,
+				}
+			end
+		elseif intent == "M2Release" then
+			local res = WeaponComboEngine:ReleaseM2Charge(
+				entity,
+				if payload ~= nil then payload.Origin else nil,
+				currentTime,
+				api,
 				targetPosition
 			)
 			result = {

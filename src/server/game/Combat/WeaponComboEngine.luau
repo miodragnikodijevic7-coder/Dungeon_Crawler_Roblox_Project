@@ -14,11 +14,14 @@ local ContentTypes = require(ReplicatedStorage.Shared.Types.ContentTypes)
 local PresentationBus = require(ServerScriptService.Shared.PresentationBus)
 local Services = require(ServerScriptService.Shared.Services)
 
+local AbilityContext = require(script.Parent.AbilityContext)
 local AnimationTimingProvider = require(script.Parent.AnimationTimingProvider)
 local DamagePipeline = require(script.Parent.DamagePipeline)
 local DefenseService = require(script.Parent.DefenseService)
 local HitboxService = require(script.Parent.HitboxService)
 local ManaService = require(script.Parent.ManaService)
+local MotionService = require(script.Parent.MotionService)
+local StatusEffectService = require(script.Parent.StatusEffectService)
 
 export type M1Result = {
 	Success: boolean,
@@ -39,11 +42,92 @@ export type M2Result = {
 	TargetsHit: { CombatTypes.Entity },
 	DamageResults: { CombatTypes.DamageResult },
 	Timing: AnimationTimingProvider.TimingWindow?,
+	ChargeRatio: number?,
+	TierIndex: number?,
 }
+
+export type ActiveChargeInfo = {
+	ChargeRatio: number,
+	TierIndex: number,
+	MaxChargeSeconds: number,
+	MoveSpeedMultiplier: number,
+}
+
+type ChargeState = {
+	Entity: CombatTypes.Entity,
+	EntityId: string,
+	WeaponId: string,
+	Config: ContentTypes.ChargeM2Config,
+	StartedAt: number,
+	Elapsed: number,
+	MaxChargeSeconds: number,
+	MinChargeSeconds: number,
+	AutoReleaseAtMax: boolean,
+	InterruptPolicy: CombatTypes.ChargeInterruptPolicy,
+	AllowDashCancel: boolean,
+	MoveSpeedMultiplier: number,
+	Tiers: { number },
+	CurrentTierIndex: number,
+	Origin: CFrame?,
+	TargetPosition: Vector3?,
+	Api: CombatTypes.CombatAPI?,
+	ChargeColorStart: Color3,
+	ChargeColorMax: Color3,
+}
+
+local DEFAULT_CHARGE_COLOR_START = Color3.fromRGB(190, 220, 255)
+local DEFAULT_CHARGE_COLOR_MAX = Color3.fromRGB(255, 204, 86)
+local DEFAULT_STEP_DURATION = 0.12
+local DEFAULT_MELEE_M1_IMPULSE = 14.0
+local DEFAULT_MELEE_CRIT_IMPULSE = 20.0
+local EPSILON = 1e-6
 
 local _weaponHandlesByEntityId: { [string]: { CombatTypes.DisconnectHandle } } = {}
 local _equippedWeaponIdByEntityId: { [string]: string } = {}
+local _chargeByEntityId: { [string]: ChargeState } = {}
 local _clockOverride: (() -> number)? = nil
+
+local function isClockDriven(now: number?): boolean
+	return now ~= nil or _clockOverride ~= nil
+end
+
+local function lerpNumber(a: number, b: number, t: number): number
+	return a + (b - a) * t
+end
+
+local function normalizeTiers(rawTiers: { number }?): { number }
+	if rawTiers == nil or #rawTiers == 0 then
+		return { 0.5, 1.0 }
+	end
+	local copy: { number } = {}
+	for _, v in ipairs(rawTiers) do
+		table.insert(copy, math.clamp(v, 0, 1))
+	end
+	table.sort(copy)
+	return copy
+end
+
+local function computeChargeRatio(state: ChargeState, now: number?): number
+	if state.MaxChargeSeconds <= 0 then
+		return 1.0
+	end
+	local elapsed = if isClockDriven(now)
+		then math.max(0, (if now ~= nil then now elseif _clockOverride ~= nil then _clockOverride() else os.clock()) - state.StartedAt)
+		else math.max(0, state.Elapsed)
+	return math.clamp(elapsed / state.MaxChargeSeconds, 0, 1)
+end
+
+local function computeTierIndex(tiers: { number }, ratio: number): number
+	local idx = 0
+	for i, breakpoint in ipairs(tiers) do
+		if ratio + 1e-5 >= breakpoint then
+			idx = i
+		else
+			break
+		end
+	end
+	return idx
+end
 
 local function getNow(now: number?): number
 	if now ~= nil then
@@ -66,6 +150,12 @@ local function cloneHitboxSpec(spec: CombatTypes.HitboxSpec): CombatTypes.Hitbox
 		Offset = spec.Offset,
 		MaxTargets = spec.MaxTargets,
 		IncludeAllies = spec.IncludeAllies,
+		PierceEnemies = spec.PierceEnemies,
+		PierceWalls = spec.PierceWalls,
+		LifetimeSeconds = spec.LifetimeSeconds,
+		FadeStartSeconds = spec.FadeStartSeconds,
+		VisualStyle = spec.VisualStyle,
+		Width = spec.Width,
 	}
 end
 
@@ -158,10 +248,85 @@ local function scaleTimingByAttackSpeed(
 	}
 end
 
+local function cancelChargeInternal(entityId: string, reason: string, now: number?): boolean
+	local state = _chargeByEntityId[entityId]
+	if state == nil then
+		return false
+	end
+	_chargeByEntityId[entityId] = nil
+
+	local ratio = computeChargeRatio(state, now)
+	if state.Entity.CombatState == "Charging" then
+		state.Entity.CombatState = "Idle"
+	end
+
+	PresentationBus:Emit("M2ChargeCancel", {
+		EntityId = entityId,
+		WeaponId = state.WeaponId,
+		Reason = reason,
+		ChargeRatio = ratio,
+		SfxKey = "M2_ChargeCancel",
+	})
+	return true
+end
+
+local function reconcileChargeState(entity: CombatTypes.Entity, now: number?): ChargeState?
+	local state = _chargeByEntityId[entity.Id]
+	if state == nil then
+		return nil
+	end
+	state.Entity = entity
+	if entity.CombatState == "Dead" or entity.HP <= 0 then
+		cancelChargeInternal(entity.Id, "Dead", now)
+		return nil
+	end
+	local currentTime = getNow(now)
+	if StatusEffectService:IsControlLocked(entity, currentTime) then
+		cancelChargeInternal(entity.Id, "ControlLocked", now)
+		return nil
+	end
+	return state
+end
+
 local WeaponComboEngine = {}
 
 function WeaponComboEngine:SetClock(clockFn: (() -> number)?): ()
 	_clockOverride = clockFn
+end
+
+function WeaponComboEngine:IsChargingM2(entity: CombatTypes.Entity, now: number?): boolean
+	return reconcileChargeState(entity, now) ~= nil
+end
+
+function WeaponComboEngine:GetChargeMoveSpeedMultiplier(entity: CombatTypes.Entity, now: number?): number
+	local state = reconcileChargeState(entity, now)
+	if state == nil then
+		return 1.0
+	end
+	return state.MoveSpeedMultiplier
+end
+
+function WeaponComboEngine:GetActiveChargeInfo(entity: CombatTypes.Entity, now: number?): ActiveChargeInfo?
+	local state = reconcileChargeState(entity, now)
+	if state == nil then
+		return nil
+	end
+	local ratio = computeChargeRatio(state, now)
+	return {
+		ChargeRatio = ratio,
+		TierIndex = computeTierIndex(state.Tiers, ratio),
+		MaxChargeSeconds = state.MaxChargeSeconds,
+		MoveSpeedMultiplier = state.MoveSpeedMultiplier,
+	}
+end
+
+function WeaponComboEngine:CancelCharge(
+	entityOrId: CombatTypes.Entity | string,
+	reason: string?,
+	now: number?
+): boolean
+	local entityId = if typeof(entityOrId) == "string" then entityOrId else entityOrId.Id
+	return cancelChargeInternal(entityId, reason or "Cancelled", now)
 end
 
 function WeaponComboEngine:GetWeaponDef(weaponId: string?): ContentTypes.WeaponDef?
@@ -207,6 +372,7 @@ function WeaponComboEngine:GetBoundHandleCount(entityOrId: CombatTypes.Entity | 
 end
 
 function WeaponComboEngine:UnequipWeapon(entity: CombatTypes.Entity): ()
+	cancelChargeInternal(entity.Id, "WeaponUnequipped", nil)
 	HitboxService:CancelEntityHitboxes(entity.Id)
 	disconnectEntityWeaponHandles(entity.Id)
 	entity.Equipped.WeaponId = nil
@@ -227,7 +393,8 @@ function WeaponComboEngine:EquipWeapon(
 		return false, "ClassNotAllowed"
 	end
 
-	-- Always cancel active live hitboxes and disconnect previous weapon's passive hooks before binding the new weapon.
+	-- Always cancel active charge, live hitboxes, and disconnect previous weapon's passive hooks before binding the new weapon.
+	cancelChargeInternal(entity.Id, "WeaponSwapped", nil)
 	HitboxService:CancelEntityHitboxes(entity.Id)
 	disconnectEntityWeaponHandles(entity.Id)
 
@@ -259,6 +426,7 @@ end
 
 function WeaponComboEngine:CleanupEntity(entityOrId: CombatTypes.Entity | string): ()
 	local entityId = if typeof(entityOrId) == "string" then entityOrId else entityOrId.Id
+	cancelChargeInternal(entityId, "EntityCleanup", nil)
 	HitboxService:CancelEntityHitboxes(entityId)
 	disconnectEntityWeaponHandles(entityId)
 end
@@ -299,7 +467,7 @@ function WeaponComboEngine:ExecuteM1(
 	end
 
 	local isLiveMode = HitboxService:HasLiveAdapter()
-	if isLiveMode and (entity.CombatState == "Attacking" or entity.CombatState == "Casting") then
+	if isLiveMode and (entity.CombatState == "Attacking" or entity.CombatState == "Casting" or entity.CombatState == "Charging") then
 		return {
 			Success = false,
 			Reason = "Busy",
@@ -468,6 +636,17 @@ function WeaponComboEngine:ExecuteM1(
 
 	entity.CombatState = "Attacking"
 
+	local activeHand: CombatTypes.ActiveHand = stepDef.ActiveHand or "Right"
+	local hitbox = ctx.Hitbox or (if isCritical then weapon.CriticalHitbox else stepDef.Hitbox)
+	local explicitImpulse = stepDef.StepImpulse
+	local stepDuration = stepDef.StepDuration or DEFAULT_STEP_DURATION
+	local appliedImpulse: number? = nil
+	if explicitImpulse ~= nil and explicitImpulse > 0 then
+		appliedImpulse = explicitImpulse
+	elseif isLiveMode and explicitImpulse == nil and hitbox.Shape ~= "Projectile" then
+		appliedImpulse = if isCritical then DEFAULT_MELEE_CRIT_IMPULSE else DEFAULT_MELEE_M1_IMPULSE
+	end
+
 	entity.Bus.OnM1Start:Emit(ctx)
 
 	PresentationBus:Emit(if isCritical then "WeaponCritical" else "WeaponM1", {
@@ -476,6 +655,9 @@ function WeaponComboEngine:ExecuteM1(
 		ComboStep = nextStep,
 		RequiredComboSteps = finalRequiredSteps,
 		IsCritical = isCritical,
+		ActiveHand = activeHand,
+		StepImpulse = appliedImpulse,
+		StepDuration = if appliedImpulse ~= nil then stepDuration else nil,
 		AttackSpeed = attackSpeed,
 		WindupSeconds = ctx.WindupSeconds,
 		ActiveSeconds = timing.ActiveSeconds,
@@ -486,7 +668,10 @@ function WeaponComboEngine:ExecuteM1(
 		SfxKey = ctx.Presentation.SfxKey,
 	})
 
-	local hitbox = ctx.Hitbox or (if isCritical then weapon.CriticalHitbox else stepDef.Hitbox)
+	if appliedImpulse ~= nil and appliedImpulse > 0 then
+		MotionService:StepLunge(entity, nil, appliedImpulse, stepDuration)
+	end
+
 	local attackPower = math.max(0, entity.Stats:Get("AttackPower", currentTime))
 	local attackScale = attackPower / CombatConstants.Defaults.AttackPower
 	local damageAmount = weapon.BaseDamage * attackScale * ctx.DamageMult
@@ -590,6 +775,7 @@ function WeaponComboEngine:ExecuteM1(
 				RecoverySeconds = timing.RecoverySeconds,
 				ActionKind = if isCritical then "Critical" else "M1",
 				WeaponId = weapon.Id,
+				ActiveHand = activeHand,
 				Presentation = ctx.Presentation,
 				TotalPasses = totalPasses,
 				OnActiveStart = emitCriticalOnce,
@@ -645,86 +831,73 @@ function WeaponComboEngine:ExecuteM1(
 	}
 end
 
-type CapturedM2Query = {
-	Spec: CombatTypes.HitboxSpec,
-	Origin: CFrame?,
-	Packets: { CombatTypes.DamagePacket },
-}
-
-local function clonePacketForTarget(
-	template: CombatTypes.DamagePacket,
-	target: CombatTypes.Entity
-): CombatTypes.DamagePacket
+local function emptyM2Result(reason: string?, ctx: CombatTypes.ActionContext?, timing: AnimationTimingProvider.TimingWindow?): M2Result
 	return {
-		Source = template.Source,
-		Target = target,
-		Amount = template.Amount,
-		DamageType = template.DamageType,
-		PoiseDamage = template.PoiseDamage,
-		IsCritical = template.IsCritical,
-		CanParry = template.CanParry,
-		IgnoreShield = template.IgnoreShield,
-		Cancelled = template.Cancelled,
-		ActionKind = template.ActionKind,
-		SourceId = template.SourceId,
-		Presentation = clonePresentation(template.Presentation),
-		Tags = cloneTags(template.Tags),
+		Success = false,
+		Reason = reason,
+		Context = ctx,
+		TargetsHit = {},
+		DamageResults = {},
+		Timing = timing,
+		ChargeRatio = nil,
+		TierIndex = nil,
 	}
 end
 
-function WeaponComboEngine:ExecuteM2(
+local function mergeDeclarativeProjectileSpec(
+	baseSpec: CombatTypes.HitboxSpec,
+	decl: CombatTypes.DeclarativeProjectileSpec
+): CombatTypes.HitboxSpec
+	local merged = cloneHitboxSpec(baseSpec)
+	if decl.PierceEnemies ~= nil then
+		merged.PierceEnemies = decl.PierceEnemies
+	end
+	if decl.PierceWalls ~= nil then
+		merged.PierceWalls = decl.PierceWalls
+	end
+	if decl.LifetimeSeconds ~= nil then
+		merged.LifetimeSeconds = decl.LifetimeSeconds
+	end
+	if decl.FadeStartSeconds ~= nil then
+		merged.FadeStartSeconds = decl.FadeStartSeconds
+	end
+	if decl.VisualStyle ~= nil then
+		merged.VisualStyle = decl.VisualStyle
+	end
+	if decl.Width ~= nil then
+		merged.Width = decl.Width
+	end
+	return merged
+end
+
+local function executeM2Internal(
 	entity: CombatTypes.Entity,
 	origin: CFrame?,
 	now: number?,
 	api: CombatTypes.CombatAPI?,
-	targetPosition: Vector3?
+	targetPosition: Vector3?,
+	chargeRatio: number?,
+	tierIndex: number?,
+	releaseAnimKey: string?
 ): M2Result
 	local currentTime = getNow(now)
-	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime)
+	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime, "M2")
 	if not canAct then
-		return {
-			Success = false,
-			Reason = blockReason,
-			Context = nil,
-			TargetsHit = {},
-			DamageResults = {},
-			Timing = nil,
-		}
+		return emptyM2Result(blockReason, nil, nil)
 	end
 
 	local isLiveMode = HitboxService:HasLiveAdapter()
 	if isLiveMode and (entity.CombatState == "Attacking" or entity.CombatState == "Casting") then
-		return {
-			Success = false,
-			Reason = "Busy",
-			Context = nil,
-			TargetsHit = {},
-			DamageResults = {},
-			Timing = nil,
-		}
+		return emptyM2Result("Busy", nil, nil)
 	end
 
 	local weapon = WeaponComboEngine:GetWeaponDef(entity.Equipped.WeaponId)
 	if weapon == nil then
-		return {
-			Success = false,
-			Reason = "NoValidWeaponEquipped",
-			Context = nil,
-			TargetsHit = {},
-			DamageResults = {},
-			Timing = nil,
-		}
+		return emptyM2Result("NoValidWeaponEquipped", nil, nil)
 	end
 
 	if (entity.Cooldowns["M2"] or 0) > currentTime then
-		return {
-			Success = false,
-			Reason = "OnCooldown",
-			Context = nil,
-			TargetsHit = {},
-			DamageResults = {},
-			Timing = nil,
-		}
+		return emptyM2Result("OnCooldown", nil, nil)
 	end
 
 	local recoveryScale = getRecoveryScale(entity, currentTime)
@@ -738,14 +911,30 @@ function WeaponComboEngine:ExecuteM2(
 		attackSpeed
 	)
 
+	local baseDamageMult = if weapon.M2DamageMult ~= nil then weapon.M2DamageMult else 1.5
+	local basePoiseDamage = if weapon.M2PoiseDamage ~= nil then weapon.M2PoiseDamage else 25
+	local chargeCfg = weapon.ChargeM2
+	local clampedRatio: number? = if chargeRatio ~= nil then math.clamp(chargeRatio, 0, 1) else nil
+	if clampedRatio ~= nil and chargeCfg ~= nil then
+		local dmgScale = lerpNumber(chargeCfg.DamageMultMin or 1.0, chargeCfg.DamageMultMax or 1.0, clampedRatio)
+		local poiseScale = lerpNumber(chargeCfg.PoiseMultMin or 1.0, chargeCfg.PoiseMultMax or 1.0, clampedRatio)
+		baseDamageMult *= dmgScale
+		basePoiseDamage *= poiseScale
+	end
+
+	local presentation = clonePresentation(weapon.M2Presentation)
+	if releaseAnimKey ~= nil and releaseAnimKey ~= "" then
+		presentation.AnimKey = releaseAnimKey
+	end
+
 	local ctx: CombatTypes.ActionContext = {
 		Source = entity,
 		ActionKind = "M2",
 		WeaponId = weapon.Id,
 		ComboStep = entity.ComboStep,
 		RequiredComboSteps = #weapon.ComboSteps,
-		DamageMult = if weapon.M2DamageMult ~= nil then weapon.M2DamageMult else 1.5,
-		PoiseDamage = if weapon.M2PoiseDamage ~= nil then weapon.M2PoiseDamage else 25,
+		DamageMult = baseDamageMult,
+		PoiseDamage = basePoiseDamage,
 		IsCritical = false,
 		ManaCost = weapon.M2ManaCost,
 		Cooldown = weapon.M2Cooldown,
@@ -753,31 +942,17 @@ function WeaponComboEngine:ExecuteM2(
 		Hitbox = cloneHitboxSpec(weapon.M2Hitbox),
 		ExtraHits = 0,
 		Cancelled = false,
-		Presentation = clonePresentation(weapon.M2Presentation),
+		Presentation = presentation,
 		Tags = {},
 	}
 
 	entity.Bus.ModifyM2:Run(ctx)
 	if ctx.Cancelled then
-		return {
-			Success = false,
-			Reason = "Cancelled",
-			Context = ctx,
-			TargetsHit = {},
-			DamageResults = {},
-			Timing = timing,
-		}
+		return emptyM2Result("Cancelled", ctx, timing)
 	end
 
 	if ctx.ManaCost > 0 and not ManaService:SpendMana(entity, ctx.ManaCost) then
-		return {
-			Success = false,
-			Reason = "InsufficientMana",
-			Context = ctx,
-			TargetsHit = {},
-			DamageResults = {},
-			Timing = timing,
-		}
+		return emptyM2Result("InsufficientMana", ctx, timing)
 	end
 
 	local cdr = math.clamp(entity.CooldownReduction, 0, 0.80)
@@ -788,150 +963,96 @@ function WeaponComboEngine:ExecuteM2(
 
 	local targetsHit: { CombatTypes.Entity } = {}
 	local damageResults: { CombatTypes.DamageResult } = {}
-	local lungeDisplacement: Vector3? = nil
+	local launchedAsync = false
+	local combatApi: CombatTypes.CombatAPI = if api ~= nil then api else Services:GetCombatAPI()
+	local attackPower = math.max(0, entity.Stats:Get("AttackPower", currentTime))
+	local attackScale = attackPower / CombatConstants.Defaults.AttackPower
+	local damageAmount = weapon.BaseDamage * attackScale * ctx.DamageMult
+	local poiseDamage = if ctx.PoiseDamage ~= nil then ctx.PoiseDamage else basePoiseDamage
+	local damageType = resolveWeaponDamageType(weapon)
+	local totalPasses = 1 + math.max(0, math.floor(ctx.ExtraHits))
+	local activeHand: CombatTypes.ActiveHand = if weapon.WieldMode == "Dual" then "Both" else "Right"
 
-	if isLiveMode then
-		local launchedAsync = false
+	local function applyDeclarativeM2Hit(target: CombatTypes.Entity, hitTime: number?): ()
+		local m2Tags = cloneTags(ctx.Tags)
+		m2Tags["NoManaGain"] = true
+		local packet: CombatTypes.DamagePacket = {
+			Source = entity,
+			Target = target,
+			Amount = damageAmount,
+			DamageType = damageType,
+			PoiseDamage = poiseDamage,
+			IsCritical = ctx.IsCritical == true,
+			CanParry = true,
+			IgnoreShield = false,
+			Cancelled = false,
+			ActionKind = "M2",
+			SourceId = weapon.Id,
+			Presentation = clonePresentation(ctx.Presentation),
+			Tags = m2Tags,
+		}
+		local result = DamagePipeline:ApplyDamage(packet, hitTime)
+		table.insert(targetsHit, target)
+		table.insert(damageResults, result)
+	end
 
-		if weapon.OnM2Cast ~= nil then
-			local combatApi: CombatTypes.CombatAPI = if api ~= nil then api else Services:GetCombatAPI()
-			local sentinel = ({
-				Id = "__LiveCaptureSentinel",
-				Kind = "Monster",
-				Team = "Enemies",
-				HP = 100,
-				MaxHP = 100,
-				Shield = 0,
-				Mana = 0,
-				MaxMana = 0,
-				Poise = 100,
-				MaxPoise = 100,
-				CFrame = entity.CFrame,
-				CombatState = "Idle",
-				Tags = {},
-			} :: unknown) :: CombatTypes.Entity
+	if weapon.OnM2Release ~= nil then
+		local abilityCtx = AbilityContext.new(entity, combatApi, {
+			SourceId = weapon.Id,
+			ActionKind = "M2",
+			Element = damageType,
+			PowerMult = ctx.DamageMult,
+			TargetPosition = targetPosition,
+			Presentation = clonePresentation(ctx.Presentation),
+			Tags = cloneTags(ctx.Tags),
+		})
 
-			local capturedQueries: { CapturedM2Query } = {}
-			local currentCapture: CapturedM2Query? = nil
-
-			local captureApi: CombatTypes.CombatAPI = {
-				ApplyDamage = function(
-					_self: CombatTypes.CombatAPI,
-					packet: CombatTypes.DamagePacket
-				): CombatTypes.DamageResult
-					if packet.Target == sentinel and currentCapture ~= nil then
-						table.insert(currentCapture.Packets, clonePacketForTarget(packet, sentinel))
-						return {
-							Applied = false,
-							FinalDamage = 0,
-							ShieldAbsorbed = 0,
-							HpDamage = 0,
-							ShieldBroken = false,
-							WasParried = false,
-							WasDodged = false,
-							TargetKilled = false,
-						}
-					end
-					return combatApi:ApplyDamage(packet)
-				end,
-				QueryHitbox = function(
-					_self: CombatTypes.CombatAPI,
-					source: CombatTypes.Entity,
-					spec: CombatTypes.HitboxSpec,
-					queryOrigin: CFrame?
-				): { CombatTypes.Entity }
-					if spec.Shape == "Sphere" then
-						return combatApi:QueryHitbox(source, spec, queryOrigin)
-					end
-					local entry: CapturedM2Query = {
-						Spec = cloneHitboxSpec(spec),
-						Origin = queryOrigin,
-						Packets = {},
-					}
-					table.insert(capturedQueries, entry)
-					currentCapture = entry
-					return { sentinel }
-				end,
-				SpendMana = function(_self: CombatTypes.CombatAPI, e: CombatTypes.Entity, amount: number): boolean
-					return combatApi:SpendMana(e, amount)
-				end,
-				AddMana = function(_self: CombatTypes.CombatAPI, e: CombatTypes.Entity, amount: number): number
-					return combatApi:AddMana(e, amount)
-				end,
-				AddShield = function(
-					_self: CombatTypes.CombatAPI,
-					e: CombatTypes.Entity,
-					amount: number,
-					duration: number?
-				): number
-					return combatApi:AddShield(e, amount, duration)
-				end,
-				Heal = function(_self: CombatTypes.CombatAPI, e: CombatTypes.Entity, amount: number): (number, number)
-					return combatApi:Heal(e, amount)
-				end,
-				SetCooldownReduction = function(_self: CombatTypes.CombatAPI, e: CombatTypes.Entity, val: number): ()
-					combatApi:SetCooldownReduction(e, val)
-				end,
-				TrimCooldowns = function(
-					_self: CombatTypes.CombatAPI,
-					e: CombatTypes.Entity,
-					prefix: string?,
-					seconds: number
-				): ()
-					combatApi:TrimCooldowns(e, prefix, seconds)
-				end,
-				ApplyTempStatMod = function(
-					_self: CombatTypes.CombatAPI,
-					e: CombatTypes.Entity,
-					mod: CombatTypes.TempStatModSpec
-				): string
-					return combatApi:ApplyTempStatMod(e, mod)
-				end,
-			}
-
-			local beforePos = entity.CFrame.Position
-			weapon.OnM2Cast(ctx, captureApi)
-			local delta = entity.CFrame.Position - beforePos
-			if delta.Magnitude > 0.1 then
-				lungeDisplacement = delta
+		-- Bridge transient ModifyM2 tags (e.g., Backstep) cleanly for the synchronous OnM2Release call.
+		local injectedTags: { string } = {}
+		for tagKey, tagVal in pairs(ctx.Tags) do
+			if tagVal == true and entity.Tags[tagKey] == nil then
+				entity.Tags[tagKey] = true
+				table.insert(injectedTags, tagKey)
 			end
+		end
 
-			local projEntries: { CapturedM2Query } = {}
-			local meleeSpec: CombatTypes.HitboxSpec? = nil
-			local meleeOrigin: CFrame? = nil
-			local mergedMeleePackets: { CombatTypes.DamagePacket } = {}
+		local effectiveRatio = clampedRatio or 0
+		local effectiveTier = tierIndex or 0
+		local ok, err = pcall(weapon.OnM2Release, abilityCtx, effectiveRatio, effectiveTier)
 
-			for _, entry in ipairs(capturedQueries) do
-				if #entry.Packets > 0 then
-					if entry.Spec.Shape == "Projectile" then
-						table.insert(projEntries, entry)
-					else
-						if meleeSpec == nil then
-							meleeSpec = entry.Spec
-							meleeOrigin = entry.Origin
-						end
-						for _, pkt in ipairs(entry.Packets) do
-							table.insert(mergedMeleePackets, pkt)
-						end
-					end
-				end
-			end
-
-			for index, projEntry in ipairs(projEntries) do
-				launchedAsync = true
-				local isPrimary = index == 1
-				local projPackets = projEntry.Packets
+		for _, tagKey in ipairs(injectedTags) do
+			entity.Tags[tagKey] = nil
+		end
+		if not ok then
+			error(err, 0)
+		end
+	elseif weapon.M2Projectile ~= nil then
+		local decl = weapon.M2Projectile
+		local projSpec = mergeDeclarativeProjectileSpec(ctx.Hitbox or decl.Spec, decl)
+		if isLiveMode then
+			launchedAsync = true
+			for passIndex = 1, totalPasses do
+				local isPrimary = passIndex == 1
 				HitboxService:LaunchProjectile({
 					Source = entity,
-					Spec = projEntry.Spec,
-					Origin = projEntry.Origin or origin,
-					TargetPosition = targetPosition,
-					WindupSeconds = ctx.WindupSeconds + (index - 1) * 0.12,
-					ProjectileId = weapon.Id .. "_M2",
-					VfxKey = ctx.Presentation.VfxKey,
-					SfxKey = ctx.Presentation.SfxKey,
+					Spec = projSpec,
+					Origin = origin or decl.Origin,
+					TargetPosition = targetPosition or decl.TargetPosition,
+					WindupSeconds = (decl.WindupSeconds or ctx.WindupSeconds) + (passIndex - 1) * 0.12,
+					ProjectileId = decl.ProjectileId or (weapon.Id .. "_M2"),
+					VfxKey = decl.VfxKey or ctx.Presentation.VfxKey,
+					SfxKey = decl.SfxKey or ctx.Presentation.SfxKey,
+					PierceEnemies = decl.PierceEnemies,
+					PierceWalls = decl.PierceWalls,
+					LifetimeSeconds = decl.LifetimeSeconds,
+					FadeStartSeconds = decl.FadeStartSeconds,
+					VisualStyle = decl.VisualStyle,
+					Width = decl.Width,
 					OnLaunch = if isPrimary
 						then function(): ()
+							if decl.OnLaunch ~= nil then
+								decl.OnLaunch()
+							end
 							task.delay(math.max(0.02, timing.ActiveSeconds), function()
 								if entity.CombatState == "Casting" then
 									entity.CombatState = "Idle"
@@ -939,15 +1060,18 @@ function WeaponComboEngine:ExecuteM2(
 							end)
 						end
 						else nil,
-					OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3): ()
-						for _, template in ipairs(projPackets) do
-							local res = DamagePipeline:ApplyDamage(clonePacketForTarget(template, target), nil)
-							table.insert(targetsHit, target)
-							table.insert(damageResults, res)
+					OnTargetHit = function(target: CombatTypes.Entity, hitPos: Vector3): ()
+						if decl.OnTargetHit ~= nil then
+							decl.OnTargetHit(target, hitPos)
+						else
+							applyDeclarativeM2Hit(target, nil)
 						end
 					end,
 					OnComplete = if isPrimary
 						then function(cancelled: boolean): ()
+							if decl.OnComplete ~= nil then
+								decl.OnComplete(cancelled)
+							end
 							if cancelled and entity.CombatState == "Casting" then
 								entity.CombatState = "Idle"
 							end
@@ -955,66 +1079,23 @@ function WeaponComboEngine:ExecuteM2(
 						else nil,
 				})
 			end
-
-			if meleeSpec ~= nil and #mergedMeleePackets > 0 then
-				launchedAsync = true
-				HitboxService:ExecuteMeleeWindow({
-					Source = entity,
-					Spec = meleeSpec,
-					Origin = meleeOrigin or origin,
-					WindupSeconds = ctx.WindupSeconds,
-					ActiveSeconds = timing.ActiveSeconds,
-					RecoverySeconds = timing.RecoverySeconds,
-					ActionKind = "M2",
-					WeaponId = weapon.Id,
-					Presentation = ctx.Presentation,
-					TotalPasses = 1,
-					OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3): ()
-						for _, template in ipairs(mergedMeleePackets) do
-							local res = DamagePipeline:ApplyDamage(clonePacketForTarget(template, target), nil)
-							table.insert(targetsHit, target)
-							table.insert(damageResults, res)
-						end
-					end,
-					OnComplete = function(_cancelled: boolean): ()
-						if entity.CombatState == "Casting" then
-							entity.CombatState = "Idle"
-						end
-					end,
-				})
-			end
 		else
-			local hitbox = ctx.Hitbox or weapon.M2Hitbox
-			local attackPower = math.max(0, entity.Stats:Get("AttackPower", currentTime))
-			local attackScale = attackPower / CombatConstants.Defaults.AttackPower
-			local damageAmount = weapon.BaseDamage * attackScale * ctx.DamageMult
-			local poiseDamage = if ctx.PoiseDamage ~= nil then ctx.PoiseDamage else 25
-			local damageType = resolveWeaponDamageType(weapon)
-			local totalPasses = 1 + math.max(0, math.floor(ctx.ExtraHits))
-
-			local function applyDefaultM2Hit(target: CombatTypes.Entity, hitTime: number?): ()
-				local m2Tags = cloneTags(ctx.Tags)
-				m2Tags["NoManaGain"] = true
-				local packet: CombatTypes.DamagePacket = {
-					Source = entity,
-					Target = target,
-					Amount = damageAmount,
-					DamageType = damageType,
-					PoiseDamage = poiseDamage,
-					IsCritical = ctx.IsCritical == true,
-					CanParry = true,
-					IgnoreShield = false,
-					Cancelled = false,
-					ActionKind = "M2",
-					SourceId = weapon.Id,
-					Presentation = clonePresentation(ctx.Presentation),
-					Tags = m2Tags,
-				}
-				local result = DamagePipeline:ApplyDamage(packet, hitTime)
-				table.insert(targetsHit, target)
-				table.insert(damageResults, result)
+			for _ = 1, totalPasses do
+				local foundTargets = HitboxService:Query(entity, projSpec, origin or decl.Origin)
+				for _, target in ipairs(foundTargets) do
+					if decl.OnTargetHit ~= nil then
+						decl.OnTargetHit(target, target.CFrame.Position)
+					else
+						applyDeclarativeM2Hit(target, currentTime)
+					end
+				end
 			end
-
+		end
+	elseif not isLiveMode and weapon.OnM2Cast ~= nil then
+		weapon.OnM2Cast(ctx, combatApi)
+	else
+		local hitbox = ctx.Hitbox or weapon.M2Hitbox
+		if isLiveMode then
 			if hitbox.Shape == "Projectile" then
 				launchedAsync = true
 				for passIndex = 1, totalPasses do
@@ -1038,7 +1119,7 @@ function WeaponComboEngine:ExecuteM2(
 							end
 							else nil,
 						OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3): ()
-							applyDefaultM2Hit(target, nil)
+							applyDeclarativeM2Hit(target, nil)
 						end,
 						OnComplete = if isPrimary
 							then function(cancelled: boolean): ()
@@ -1053,7 +1134,7 @@ function WeaponComboEngine:ExecuteM2(
 				for _ = 1, totalPasses do
 					local foundTargets = HitboxService:Query(entity, hitbox, origin)
 					for _, target in ipairs(foundTargets) do
-						applyDefaultM2Hit(target, currentTime)
+						applyDeclarativeM2Hit(target, nil)
 					end
 				end
 			else
@@ -1067,10 +1148,11 @@ function WeaponComboEngine:ExecuteM2(
 					RecoverySeconds = timing.RecoverySeconds,
 					ActionKind = "M2",
 					WeaponId = weapon.Id,
+					ActiveHand = activeHand,
 					Presentation = ctx.Presentation,
 					TotalPasses = totalPasses,
 					OnTargetHit = function(target: CombatTypes.Entity, _hitPos: Vector3): ()
-						applyDefaultM2Hit(target, nil)
+						applyDeclarativeM2Hit(target, nil)
 					end,
 					OnComplete = function(_cancelled: boolean): ()
 						if entity.CombatState == "Casting" then
@@ -1079,75 +1161,12 @@ function WeaponComboEngine:ExecuteM2(
 					end,
 				})
 			end
-		end
-
-		entity.Bus.OnM2Cast:Emit(ctx)
-
-		PresentationBus:Emit("WeaponM2", {
-			EntityId = entity.Id,
-			WeaponId = weapon.Id,
-			ManaCost = ctx.ManaCost,
-			Cooldown = effectiveCooldown,
-			AttackSpeed = attackSpeed,
-			WindupSeconds = ctx.WindupSeconds,
-			ActiveSeconds = timing.ActiveSeconds,
-			RecoverySeconds = timing.RecoverySeconds,
-			TotalSeconds = ctx.WindupSeconds + timing.ActiveSeconds + timing.RecoverySeconds,
-			LungeDisplacement = lungeDisplacement,
-			AnimKey = ctx.Presentation.AnimKey,
-			VfxKey = ctx.Presentation.VfxKey,
-			SfxKey = ctx.Presentation.SfxKey,
-		})
-
-		if not launchedAsync and entity.CombatState == "Casting" then
-			entity.CombatState = "Idle"
-		end
-
-		return {
-			Success = true,
-			Reason = nil,
-			Context = ctx,
-			TargetsHit = targetsHit,
-			DamageResults = damageResults,
-			Timing = timing,
-		}
-	end
-
-	if weapon.OnM2Cast ~= nil then
-		local combatApi: CombatTypes.CombatAPI = if api ~= nil then api else Services:GetCombatAPI()
-		weapon.OnM2Cast(ctx, combatApi)
-	else
-		local hitbox = ctx.Hitbox or weapon.M2Hitbox
-		local attackPower = math.max(0, entity.Stats:Get("AttackPower", currentTime))
-		local attackScale = attackPower / CombatConstants.Defaults.AttackPower
-		local damageAmount = weapon.BaseDamage * attackScale * ctx.DamageMult
-		local poiseDamage = if ctx.PoiseDamage ~= nil then ctx.PoiseDamage else 25
-		local damageType = resolveWeaponDamageType(weapon)
-		local totalPasses = 1 + math.max(0, math.floor(ctx.ExtraHits))
-
-		for _ = 1, totalPasses do
-			local foundTargets = HitboxService:Query(entity, hitbox, origin)
-			for _, target in ipairs(foundTargets) do
-				local m2Tags = cloneTags(ctx.Tags)
-				m2Tags["NoManaGain"] = true
-				local packet: CombatTypes.DamagePacket = {
-					Source = entity,
-					Target = target,
-					Amount = damageAmount,
-					DamageType = damageType,
-					PoiseDamage = poiseDamage,
-					IsCritical = ctx.IsCritical == true,
-					CanParry = true,
-					IgnoreShield = false,
-					Cancelled = false,
-					ActionKind = "M2",
-					SourceId = weapon.Id,
-					Presentation = clonePresentation(ctx.Presentation),
-					Tags = m2Tags,
-				}
-				local result = DamagePipeline:ApplyDamage(packet, currentTime)
-				table.insert(targetsHit, target)
-				table.insert(damageResults, result)
+		else
+			for _ = 1, totalPasses do
+				local foundTargets = HitboxService:Query(entity, hitbox, origin)
+				for _, target in ipairs(foundTargets) do
+					applyDeclarativeM2Hit(target, currentTime)
+				end
 			end
 		end
 	end
@@ -1164,12 +1183,15 @@ function WeaponComboEngine:ExecuteM2(
 		ActiveSeconds = timing.ActiveSeconds,
 		RecoverySeconds = timing.RecoverySeconds,
 		TotalSeconds = ctx.WindupSeconds + timing.ActiveSeconds + timing.RecoverySeconds,
+		ActiveHand = activeHand,
+		ChargeRatio = clampedRatio,
+		TierIndex = tierIndex,
 		AnimKey = ctx.Presentation.AnimKey,
 		VfxKey = ctx.Presentation.VfxKey,
 		SfxKey = ctx.Presentation.SfxKey,
 	})
 
-	if entity.CombatState == "Casting" then
+	if not launchedAsync and entity.CombatState == "Casting" then
 		entity.CombatState = "Idle"
 	end
 
@@ -1180,7 +1202,246 @@ function WeaponComboEngine:ExecuteM2(
 		TargetsHit = targetsHit,
 		DamageResults = damageResults,
 		Timing = timing,
+		ChargeRatio = clampedRatio,
+		TierIndex = tierIndex,
 	}
+end
+
+function WeaponComboEngine:ExecuteM2(
+	entity: CombatTypes.Entity,
+	origin: CFrame?,
+	now: number?,
+	api: CombatTypes.CombatAPI?,
+	targetPosition: Vector3?
+): M2Result
+	if _chargeByEntityId[entity.Id] ~= nil then
+		cancelChargeInternal(entity.Id, "ReplacedByInstantM2", now)
+	end
+	return executeM2Internal(entity, origin, now, api, targetPosition, nil, nil, nil)
+end
+
+function WeaponComboEngine:StartM2Charge(
+	entity: CombatTypes.Entity,
+	origin: CFrame?,
+	now: number?,
+	api: CombatTypes.CombatAPI?,
+	targetPosition: Vector3?
+): M2Result
+	local currentTime = getNow(now)
+	local weapon = WeaponComboEngine:GetWeaponDef(entity.Equipped.WeaponId)
+	if weapon == nil then
+		return emptyM2Result("NoValidWeaponEquipped", nil, nil)
+	end
+
+	local chargeCfg = weapon.ChargeM2
+	if chargeCfg == nil or chargeCfg.MaxChargeSeconds <= 0 then
+		return WeaponComboEngine:ExecuteM2(entity, origin, currentTime, api, targetPosition)
+	end
+
+	if reconcileChargeState(entity, currentTime) ~= nil then
+		return emptyM2Result("AlreadyCharging", nil, nil)
+	end
+
+	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime, "M2")
+	if not canAct then
+		return emptyM2Result(blockReason, nil, nil)
+	end
+
+	local isLiveMode = HitboxService:HasLiveAdapter()
+	if isLiveMode and (entity.CombatState == "Attacking" or entity.CombatState == "Casting") then
+		return emptyM2Result("Busy", nil, nil)
+	end
+
+	if (entity.Cooldowns["M2"] or 0) > currentTime then
+		return emptyM2Result("OnCooldown", nil, nil)
+	end
+
+	if weapon.M2ManaCost > 0 and entity.Mana + EPSILON < weapon.M2ManaCost then
+		return emptyM2Result("InsufficientMana", nil, nil)
+	end
+
+	local tiers = normalizeTiers(chargeCfg.Tiers)
+	local colorStart = chargeCfg.ChargeColorStart or DEFAULT_CHARGE_COLOR_START
+	local colorMax = chargeCfg.ChargeColorMax or DEFAULT_CHARGE_COLOR_MAX
+	local moveSpeedMult = if chargeCfg.MoveSpeedMultiplier ~= nil
+		then math.clamp(chargeCfg.MoveSpeedMultiplier, 0, 1.5)
+		else 0.55
+	local interruptPolicy: CombatTypes.ChargeInterruptPolicy = chargeCfg.InterruptPolicy or "AnyHit"
+	local allowDashCancel = if chargeCfg.AllowDashCancel ~= nil then chargeCfg.AllowDashCancel else true
+	local chargeAnimKey = chargeCfg.ChargeAnimKey or (weapon.Id .. "_M2_Charge")
+
+	entity.CombatState = "Charging"
+	_chargeByEntityId[entity.Id] = {
+		Entity = entity,
+		EntityId = entity.Id,
+		WeaponId = weapon.Id,
+		Config = chargeCfg,
+		StartedAt = currentTime,
+		Elapsed = 0,
+		MaxChargeSeconds = chargeCfg.MaxChargeSeconds,
+		MinChargeSeconds = math.max(0, chargeCfg.MinChargeSeconds or 0),
+		AutoReleaseAtMax = chargeCfg.AutoReleaseAtMax == true,
+		InterruptPolicy = interruptPolicy,
+		AllowDashCancel = allowDashCancel,
+		MoveSpeedMultiplier = moveSpeedMult,
+		Tiers = tiers,
+		CurrentTierIndex = 0,
+		Origin = origin,
+		TargetPosition = targetPosition,
+		Api = api,
+		ChargeColorStart = colorStart,
+		ChargeColorMax = colorMax,
+	}
+
+	PresentationBus:Emit("M2ChargeStart", {
+		EntityId = entity.Id,
+		WeaponId = weapon.Id,
+		MaxChargeSeconds = chargeCfg.MaxChargeSeconds,
+		MinChargeSeconds = math.max(0, chargeCfg.MinChargeSeconds or 0),
+		Tiers = table.clone(tiers),
+		MoveSpeedMultiplier = moveSpeedMult,
+		ChargeColorStart = colorStart,
+		ChargeColorMax = colorMax,
+		ChargeVfxStyle = chargeCfg.ChargeVfxStyle or "Default",
+		AnimKey = chargeAnimKey,
+		VfxKey = chargeCfg.ChargeVfxStyle or "M2_Charge",
+		SfxKey = "M2_ChargeLoop",
+	})
+
+	return {
+		Success = true,
+		Reason = nil,
+		Context = nil,
+		TargetsHit = {},
+		DamageResults = {},
+		Timing = nil,
+		ChargeRatio = 0,
+		TierIndex = 0,
+	}
+end
+
+function WeaponComboEngine:ReleaseM2Charge(
+	entity: CombatTypes.Entity,
+	origin: CFrame?,
+	now: number?,
+	api: CombatTypes.CombatAPI?,
+	targetPosition: Vector3?
+): M2Result
+	local currentTime = getNow(now)
+	local state = _chargeByEntityId[entity.Id]
+	if state == nil then
+		return emptyM2Result("NotCharging", nil, nil)
+	end
+
+	local ratio = computeChargeRatio(state, currentTime)
+	local tierIdx = computeTierIndex(state.Tiers, ratio)
+	_chargeByEntityId[entity.Id] = nil
+
+	if entity.CombatState == "Dead" or entity.HP <= 0 then
+		PresentationBus:Emit("M2ChargeCancel", {
+			EntityId = entity.Id,
+			WeaponId = state.WeaponId,
+			Reason = "Dead",
+			ChargeRatio = ratio,
+			SfxKey = "M2_ChargeCancel",
+		})
+		return emptyM2Result("Dead", nil, nil)
+	end
+
+	if StatusEffectService:IsControlLocked(entity, currentTime) then
+		if entity.CombatState == "Charging" then
+			entity.CombatState = "Idle"
+		end
+		PresentationBus:Emit("M2ChargeCancel", {
+			EntityId = entity.Id,
+			WeaponId = state.WeaponId,
+			Reason = "ControlLocked",
+			ChargeRatio = ratio,
+			SfxKey = "M2_ChargeCancel",
+		})
+		return emptyM2Result("ControlLocked", nil, nil)
+	end
+
+	if entity.CombatState == "Charging" then
+		entity.CombatState = "Idle"
+	end
+
+	local execOrigin = if origin ~= nil then origin else state.Origin
+	local execTarget = if targetPosition ~= nil then targetPosition else state.TargetPosition
+	local execApi = if api ~= nil then api else state.Api
+
+	return executeM2Internal(
+		entity,
+		execOrigin,
+		currentTime,
+		execApi,
+		execTarget,
+		ratio,
+		tierIdx,
+		state.Config.ReleaseAnimKey
+	)
+end
+
+function WeaponComboEngine:Tick(dt: number, now: number?): ()
+	if next(_chargeByEntityId) == nil then
+		return
+	end
+
+	local useClock = isClockDriven(now)
+	local currentTime = getNow(now)
+	local stepDt = math.max(0, dt)
+
+	local snapshot: { ChargeState } = {}
+	for _, state in pairs(_chargeByEntityId) do
+		table.insert(snapshot, state)
+	end
+
+	for _, state in ipairs(snapshot) do
+		if _chargeByEntityId[state.EntityId] ~= state then
+			continue
+		end
+
+		local entity = state.Entity
+		if entity.CombatState == "Dead" or entity.HP <= 0 then
+			cancelChargeInternal(state.EntityId, "Dead", currentTime)
+			continue
+		end
+		if StatusEffectService:IsControlLocked(entity, currentTime) then
+			cancelChargeInternal(state.EntityId, "ControlLocked", currentTime)
+			continue
+		end
+		if entity.CombatState ~= "Charging" then
+			cancelChargeInternal(state.EntityId, "StateChanged", currentTime)
+			continue
+		end
+
+		if not useClock then
+			state.Elapsed += stepDt
+		end
+
+		local ratio = computeChargeRatio(state, now)
+		local nextTier = computeTierIndex(state.Tiers, ratio)
+		if nextTier > state.CurrentTierIndex then
+			for tier = state.CurrentTierIndex + 1, nextTier do
+				local isMax = ratio >= 1.0 - 1e-5 or tier >= #state.Tiers
+				PresentationBus:Emit("M2ChargeTier", {
+					EntityId = state.EntityId,
+					WeaponId = state.WeaponId,
+					TierIndex = tier,
+					ChargeRatio = ratio,
+					IsMax = isMax,
+					Color = state.ChargeColorStart:Lerp(state.ChargeColorMax, ratio),
+					VfxKey = state.Config.ChargeVfxStyle or "Charge_Tier_Pulse",
+					SfxKey = "M2_ChargeTier",
+				})
+			end
+			state.CurrentTierIndex = nextTier
+		end
+
+		if state.AutoReleaseAtMax and ratio >= 1.0 - 1e-5 then
+			WeaponComboEngine:ReleaseM2Charge(entity, state.Origin, currentTime, state.Api, state.TargetPosition)
+		end
+	end
 end
 
 function WeaponComboEngine:Reset(): ()
@@ -1189,7 +1450,62 @@ function WeaponComboEngine:Reset(): ()
 	end
 	table.clear(_weaponHandlesByEntityId)
 	table.clear(_equippedWeaponIdByEntityId)
+	table.clear(_chargeByEntityId)
 	_clockOverride = nil
 end
+
+-- Register charge cancel & interrupt hooks once (survives Reset() with zero cyclic requires).
+DefenseService:SetChargeCancelHandlers(
+	function(entity: CombatTypes.Entity, reason: string): boolean
+		local state = _chargeByEntityId[entity.Id]
+		if state == nil then
+			return true
+		end
+		if reason == "DashCancel" or reason == "ParryCancel" then
+			return state.AllowDashCancel
+		end
+		if reason == "PoiseBreak" and state.InterruptPolicy == "Uninterruptible" then
+			return false
+		end
+		return true
+	end,
+	function(entity: CombatTypes.Entity, reason: string, now: number?): boolean
+		local state = _chargeByEntityId[entity.Id]
+		if state == nil then
+			return false
+		end
+		if reason == "PoiseBreak" and state.InterruptPolicy == "Uninterruptible" then
+			return false
+		end
+		if (reason == "DashCancel" or reason == "ParryCancel") and not state.AllowDashCancel then
+			return false
+		end
+		return cancelChargeInternal(entity.Id, reason, now)
+	end
+)
+
+DamagePipeline:SetChargeInterruptHandler(
+	function(
+		target: CombatTypes.Entity,
+		poiseBroken: boolean,
+		targetKilled: boolean,
+		_finalDamage: number,
+		now: number?
+	): ()
+		local state = _chargeByEntityId[target.Id]
+		if state == nil then
+			return
+		end
+		if targetKilled then
+			cancelChargeInternal(target.Id, "Dead", now)
+			return
+		end
+		if state.InterruptPolicy == "AnyHit" then
+			cancelChargeInternal(target.Id, "InterruptedByHit", now)
+		elseif state.InterruptPolicy == "PoiseBreakOnly" and poiseBroken then
+			cancelChargeInternal(target.Id, "PoiseBreak", now)
+		end
+	end
+)
 
 return WeaponComboEngine

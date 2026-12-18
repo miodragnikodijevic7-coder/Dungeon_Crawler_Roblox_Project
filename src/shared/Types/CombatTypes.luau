@@ -99,7 +99,11 @@ export type StatContainer = {
 
 export type EntityKind = "Player" | "Monster"
 export type Team = "Players" | "Enemies" | "Neutral"
-export type CombatState = "Idle" | "Attacking" | "Dashing" | "Parrying" | "Casting" | "Staggered" | "Dead"
+export type CombatState = "Idle" | "Attacking" | "Charging" | "Dashing" | "Parrying" | "Casting" | "Staggered" | "Dead"
+export type ActiveHand = "Right" | "Left" | "Both"
+export type WieldMode = "Single" | "Dual"
+export type ChargeInterruptPolicy = "AnyHit" | "PoiseBreakOnly" | "Uninterruptible"
+export type ProjectileVisualStyle = "Bolt" | "Orb" | "Lance" | "AirSlash"
 export type DamageType = "Physical" | "Aether" | "Fire" | "Water" | "Earth" | "Air" | "Spirit" | "True"
 export type HitboxShape = "Box" | "Sphere" | "Cone" | "Capsule" | "Projectile"
 
@@ -113,6 +117,12 @@ export type HitboxSpec = {
 	Offset: CFrame?,
 	MaxTargets: number?,
 	IncludeAllies: boolean?,
+	PierceEnemies: boolean?,
+	PierceWalls: boolean?,
+	LifetimeSeconds: number?,
+	FadeStartSeconds: number?,
+	VisualStyle: ProjectileVisualStyle?,
+	Width: number?,
 }
 
 export type ProjectileLaunchRequest = {
@@ -124,8 +134,34 @@ export type ProjectileLaunchRequest = {
 	ProjectileId: string?,
 	VfxKey: string?,
 	SfxKey: string?,
+	PierceEnemies: boolean?,
+	PierceWalls: boolean?,
+	LifetimeSeconds: number?,
+	FadeStartSeconds: number?,
+	VisualStyle: ProjectileVisualStyle?,
+	Width: number?,
 	OnLaunch: (() -> ())?,
 	OnTargetHit: (target: Entity, hitPosition: Vector3) -> (),
+	OnComplete: ((cancelled: boolean) -> ())?,
+}
+
+export type DeclarativeProjectileSpec = {
+	Source: Entity?,
+	Spec: HitboxSpec,
+	Origin: CFrame?,
+	TargetPosition: Vector3?,
+	WindupSeconds: number?,
+	ProjectileId: string?,
+	VfxKey: string?,
+	SfxKey: string?,
+	PierceEnemies: boolean?,
+	PierceWalls: boolean?,
+	LifetimeSeconds: number?,
+	FadeStartSeconds: number?,
+	VisualStyle: ProjectileVisualStyle?,
+	Width: number?,
+	OnLaunch: (() -> ())?,
+	OnTargetHit: ((target: Entity, hitPosition: Vector3) -> ())?,
 	OnComplete: ((cancelled: boolean) -> ())?,
 }
 
@@ -356,6 +392,9 @@ export type ComboStepDef = {
 	Hitbox: HitboxSpec,
 	ManaGain: number?,
 	PoiseDamage: number?,
+	ActiveHand: ActiveHand?,
+	StepImpulse: number?,
+	StepDuration: number?,
 	Presentation: PresentationKeys,
 }
 

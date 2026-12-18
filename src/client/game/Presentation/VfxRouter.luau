@@ -25,6 +25,20 @@ type LocalProjectile = {
 	Finished: boolean,
 }
 
+type ActiveBeam = {
+	Beam: Beam,
+	Part0: Part,
+	Part1: Part,
+	FromEntityId: string?,
+	ToEntityId: string?,
+	FromPos: Vector3,
+	ToPos: Vector3,
+	Width: number,
+	StartTime: number,
+	Duration: number,
+	Finished: boolean,
+}
+
 local VFX_FOLDER_NAME = "CombatVfx"
 local EQUIPPED_WEAPON_NAME = "EquippedWeapon"
 
@@ -48,6 +62,7 @@ local _vfxFolder: Folder? = nil
 local _trailTokensByEntityId: { [string]: number } = {}
 local _trailSeq = 0
 local _activeProjectiles: { [string]: LocalProjectile } = {}
+local _activeBeams: { ActiveBeam } = {}
 
 local function getOrCreateVfxFolder(): Folder
 	if _vfxFolder ~= nil and _vfxFolder.Parent ~= nil then
@@ -559,6 +574,195 @@ local function destroyLocalProjectile(projId: string, impactPos: Vector3?, burst
 	end)
 end
 
+local function resolveCueColor(
+	colorVal: unknown,
+	elementVal: unknown,
+	vfxKey: string?,
+	fallbackColor: Color3?
+): Color3
+	if typeof(colorVal) == "Color3" then
+		return colorVal :: Color3
+	end
+	if typeof(elementVal) == "string" and DAMAGE_TYPE_COLORS[elementVal] ~= nil then
+		return DAMAGE_TYPE_COLORS[elementVal]
+	end
+	if vfxKey ~= nil then
+		return resolveColorFromKey(vfxKey, nil, false)
+	end
+	return fallbackColor or DAMAGE_TYPE_COLORS.Aether
+end
+
+local function destroyBeam(entry: ActiveBeam): ()
+	if entry.Finished then
+		return
+	end
+	entry.Finished = true
+	if entry.Beam.Parent ~= nil then
+		entry.Beam:Destroy()
+	end
+	if entry.Part0.Parent ~= nil then
+		entry.Part0:Destroy()
+	end
+	if entry.Part1.Parent ~= nil then
+		entry.Part1:Destroy()
+	end
+end
+
+local function clearAllBeams(): ()
+	local snapshot = table.clone(_activeBeams)
+	table.clear(_activeBeams)
+	for _, entry in ipairs(snapshot) do
+		destroyBeam(entry)
+	end
+end
+
+local function spawnLiveBeam(
+	fromEntityId: string?,
+	fromPos: Vector3?,
+	toEntityId: string?,
+	toPos: Vector3?,
+	width: number,
+	color: Color3,
+	duration: number
+): ()
+	local resolvedFrom = getEntityWorldPosition(fromEntityId) or fromPos
+	local resolvedTo = getEntityWorldPosition(toEntityId) or toPos
+	if resolvedFrom == nil or resolvedTo == nil then
+		return
+	end
+
+	local part0 = makeVfxPart("BeamAnchor0", Vector3.new(0.2, 0.2, 0.2), CFrame.new(resolvedFrom), color, 1, Enum.PartType.Block)
+	local part1 = makeVfxPart("BeamAnchor1", Vector3.new(0.2, 0.2, 0.2), CFrame.new(resolvedTo), color, 1, Enum.PartType.Block)
+
+	local att0 = Instance.new("Attachment")
+	att0.Name = "BeamAtt0"
+	att0.Parent = part0
+
+	local att1 = Instance.new("Attachment")
+	att1.Name = "BeamAtt1"
+	att1.Parent = part1
+
+	local safeWidth = math.max(0.12, width)
+	local beam = Instance.new("Beam")
+	beam.Name = "CombatCueBeam"
+	beam.Attachment0 = att0
+	beam.Attachment1 = att1
+	beam.Width0 = safeWidth
+	beam.Width1 = safeWidth
+	beam.Color = ColorSequence.new(color, Color3.fromRGB(255, 255, 255))
+	beam.FaceCamera = true
+	beam.LightEmission = 1
+	beam.LightInfluence = 0
+	beam.Segments = 6
+	beam.Transparency = NumberSequence.new(0.12)
+	beam.Parent = part0
+
+	table.insert(_activeBeams, {
+		Beam = beam,
+		Part0 = part0,
+		Part1 = part1,
+		FromEntityId = fromEntityId,
+		ToEntityId = toEntityId,
+		FromPos = resolvedFrom,
+		ToPos = resolvedTo,
+		Width = safeWidth,
+		StartTime = os.clock(),
+		Duration = math.max(0.05, duration),
+		Finished = false,
+	})
+end
+
+local function handleVfxCue(payload: { [string]: unknown }, vfxKey: string?): ()
+	local cueType = payload["CueType"]
+	if typeof(cueType) ~= "string" or cueType == "" then
+		return
+	end
+
+	local color = resolveCueColor(payload["Color"], payload["Element"], vfxKey, DAMAGE_TYPE_COLORS.Aether)
+
+	if cueType == "Burst" then
+		local entityId = if typeof(payload["EntityId"]) == "string" then payload["EntityId"] :: string else nil
+		local pos = if typeof(payload["Position"]) == "Vector3"
+			then payload["Position"] :: Vector3
+			else getEntityWorldPosition(entityId)
+		if pos == nil then
+			return
+		end
+
+		local radius = if typeof(payload["Radius"]) == "number" then math.max(0.5, payload["Radius"] :: number) else 6.0
+		local duration = if typeof(payload["Duration"]) == "number"
+			then math.max(0.08, payload["Duration"] :: number)
+			else 0.38
+		local startRadius = math.clamp(radius * 0.12, 0.35, 2.0)
+
+		spawnExpandingBurst(pos, startRadius, radius, color, duration)
+		if payload["Ring"] == true then
+			local ringRadius = if typeof(payload["RingRadius"]) == "number"
+				then math.max(0.5, payload["RingRadius"] :: number)
+				else (radius * 1.04)
+			local ringColor = resolveCueColor(payload["RingColor"], payload["RingElement"], nil, color)
+			spawnGroundRing(pos, ringRadius, ringColor, duration + 0.05)
+		end
+	elseif cueType == "Ring" then
+		local entityId = if typeof(payload["EntityId"]) == "string" then payload["EntityId"] :: string else nil
+		local pos = if typeof(payload["Position"]) == "Vector3"
+			then payload["Position"] :: Vector3
+			else getEntityWorldPosition(entityId)
+		if pos == nil then
+			return
+		end
+
+		local radius = if typeof(payload["Radius"]) == "number" then math.max(0.5, payload["Radius"] :: number) else 6.0
+		local duration = if typeof(payload["Duration"]) == "number"
+			then math.max(0.08, payload["Duration"] :: number)
+			else 0.36
+		spawnGroundRing(pos, radius, color, duration)
+	elseif cueType == "Swap" then
+		local fromEntityId = if typeof(payload["FromEntityId"]) == "string"
+			then payload["FromEntityId"] :: string
+			elseif typeof(payload["EntityAId"]) == "string" then payload["EntityAId"] :: string
+			else nil
+		local toEntityId = if typeof(payload["ToEntityId"]) == "string"
+			then payload["ToEntityId"] :: string
+			elseif typeof(payload["EntityBId"]) == "string" then payload["EntityBId"] :: string
+			else nil
+		local fromPos = if typeof(payload["FromPos"]) == "Vector3"
+			then payload["FromPos"] :: Vector3
+			else getEntityWorldPosition(fromEntityId)
+		local toPos = if typeof(payload["ToPos"]) == "Vector3"
+			then payload["ToPos"] :: Vector3
+			else getEntityWorldPosition(toEntityId)
+		local duration = if typeof(payload["Duration"]) == "number"
+			then math.max(0.10, payload["Duration"] :: number)
+			else 0.32
+
+		if fromPos ~= nil then
+			spawnExpandingBurst(fromPos, 0.6, 4.2, color, duration)
+			spawnGroundRing(fromPos, 4.6, color, duration + 0.04)
+		end
+		if toPos ~= nil then
+			spawnExpandingBurst(toPos, 0.6, 4.2, color, duration)
+			spawnGroundRing(toPos, 4.6, color, duration + 0.04)
+		end
+		if fromPos ~= nil and toPos ~= nil and (toPos - fromPos).Magnitude > 0.25 then
+			spawnLiveBeam(nil, fromPos, nil, toPos, 0.9, color, math.min(0.26, duration))
+		end
+	elseif cueType == "Beam" then
+		local fromEntityId = if typeof(payload["FromEntityId"]) == "string"
+			then payload["FromEntityId"] :: string
+			else nil
+		local toEntityId = if typeof(payload["ToEntityId"]) == "string"
+			then payload["ToEntityId"] :: string
+			else nil
+		local fromPos = if typeof(payload["FromPos"]) == "Vector3" then payload["FromPos"] :: Vector3 else nil
+		local toPos = if typeof(payload["ToPos"]) == "Vector3" then payload["ToPos"] :: Vector3 else nil
+		local width = if typeof(payload["Width"]) == "number" then payload["Width"] :: number else 1.2
+		local duration = if typeof(payload["Duration"]) == "number" then payload["Duration"] :: number else 0.45
+
+		spawnLiveBeam(fromEntityId, fromPos, toEntityId, toPos, width, color, duration)
+	end
+end
+
 local function handlePresentationEvent(eventType: unknown, rawPayload: unknown): ()
 	if typeof(eventType) ~= "string" or typeof(rawPayload) ~= "table" then
 		return
@@ -703,32 +907,15 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 			spawnGroundRing(pos - Vector3.new(0, 2.2, 0), 4.0, Color3.fromRGB(88, 238, 138), 0.35)
 			spawnFloatingPopup(pos, string.format("+%d", math.floor(healed + 0.5)), Color3.fromRGB(88, 238, 138), false)
 		end
+	elseif eventType == "VfxCue" then
+		handleVfxCue(payload, vfxKey)
+	elseif eventType == "ArenaLoaded" then
+		clearAllBeams()
 	elseif eventType == "ScrollCast" then
 		local entityId = if typeof(payload["EntityId"]) == "string" then payload["EntityId"] :: string else nil
-		local scrollId = if typeof(payload["ScrollId"]) == "string" then payload["ScrollId"] :: string else ""
-		local targetPos = if typeof(payload["TargetPosition"]) == "Vector3"
-			then payload["TargetPosition"] :: Vector3
-			else nil
 		local casterPos = getEntityWorldPosition(entityId)
-		local color = resolveColorFromKey(vfxKey, nil, false)
-
-		if scrollId == "Aether_VoidNova" then
-			local center = targetPos or casterPos
-			if center ~= nil then
-				spawnExpandingBurst(center, 1.2, 13.5, DAMAGE_TYPE_COLORS.Aether, 0.40)
-				spawnGroundRing(center, 14.0, DAMAGE_TYPE_COLORS.Fire, 0.45)
-			end
-		elseif scrollId == "Whisper_GlyphDetonation" then
-			local center = targetPos or casterPos
-			if center ~= nil then
-				spawnExpandingBurst(center, 1.0, 11.5, DAMAGE_TYPE_COLORS.Spirit, 0.38)
-				spawnGroundRing(center, 12.0, DAMAGE_TYPE_COLORS.Spirit, 0.42)
-			end
-		elseif scrollId == "Whisper_RunicWard" then
-			if casterPos ~= nil then
-				spawnExpandingBurst(casterPos, 1.5, 10.0, DAMAGE_TYPE_COLORS.Earth, 0.35)
-			end
-		elseif casterPos ~= nil then
+		if casterPos ~= nil then
+			local color = resolveColorFromKey(vfxKey, nil, false)
 			spawnExpandingBurst(casterPos, 0.5, 2.6, color, 0.24)
 		end
 	elseif eventType == "EntityKilled" then
@@ -743,7 +930,7 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 	end
 end
 
-local function stepLocalProjectiles(dt: number): ()
+local function stepLocalVisuals(dt: number): ()
 	if dt <= 0 then
 		return
 	end
@@ -763,6 +950,34 @@ local function stepLocalProjectiles(dt: number): ()
 			destroyLocalProjectile(projId, nextPos, false)
 		end
 	end
+
+	if #_activeBeams > 0 then
+		local now = os.clock()
+		for i = #_activeBeams, 1, -1 do
+			local entry = _activeBeams[i]
+			local elapsed = now - entry.StartTime
+			if entry.Finished or elapsed >= entry.Duration or entry.Part0.Parent == nil or entry.Part1.Parent == nil then
+				destroyBeam(entry)
+				table.remove(_activeBeams, i)
+			else
+				local latestFrom = getEntityWorldPosition(entry.FromEntityId) or entry.FromPos
+				local latestTo = getEntityWorldPosition(entry.ToEntityId) or entry.ToPos
+				entry.FromPos = latestFrom
+				entry.ToPos = latestTo
+				entry.Part0.CFrame = CFrame.new(latestFrom)
+				entry.Part1.CFrame = CFrame.new(latestTo)
+
+				local alpha = math.clamp(elapsed / entry.Duration, 0, 1)
+				if alpha > 0.65 then
+					local fade = math.clamp((alpha - 0.65) / 0.35, 0, 1)
+					entry.Beam.Transparency = NumberSequence.new(0.12 + 0.88 * fade)
+					local shrunkWidth = entry.Width * (1 - fade * 0.55)
+					entry.Beam.Width0 = shrunkWidth
+					entry.Beam.Width1 = shrunkWidth
+				end
+			end
+		end
+	end
 end
 
 local VfxRouter = {}
@@ -777,7 +992,7 @@ function VfxRouter:Start(): ()
 
 	local gameRemotes = Remotes.GetGameRemotes()
 	_presentationConn = gameRemotes.PresentationEvent.OnClientEvent:Connect(handlePresentationEvent)
-	_renderConn = RunService.RenderStepped:Connect(stepLocalProjectiles)
+	_renderConn = RunService.RenderStepped:Connect(stepLocalVisuals)
 end
 
 function VfxRouter:Stop(): ()
@@ -797,6 +1012,7 @@ function VfxRouter:Stop(): ()
 	for projId in pairs(table.clone(_activeProjectiles)) do
 		destroyLocalProjectile(projId, nil, false)
 	end
+	clearAllBeams()
 	table.clear(_trailTokensByEntityId)
 end
 

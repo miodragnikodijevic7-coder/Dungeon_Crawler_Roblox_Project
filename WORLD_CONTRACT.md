@@ -145,12 +145,14 @@ export type BiomePresentationDef = {
         },
     },
     CameraDefaults: {
-        OffsetZ: number,          -- Positive Z distance (looking toward -Z)
-        HeightY: number,          -- Vertical height above player focus
-        LookAheadX: number,       -- Gentle horizontal look-ahead along facing X
-        Fov: number,              -- Field of view (50-56 recommended for 2.5D readability)
-        PitchLookOffsetY: number, -- Vertical offset on look target
+        OffsetZ: number,          -- Positive Z distance (looking toward -Z; SteepIso25D default ~26-28)
+        HeightY: number,          -- Vertical height above player focus (SteepIso25D default ~32-34 for ~48°-52° downward pitch)
+        LookAheadX: number,       -- Subtle X velocity look-ahead (default ~2.8-3.0)
+        LookAheadZ: number,       -- Subtle Z velocity look-ahead (default ~2.0-2.2)
+        Fov: number,              -- Field of view (45-46 for SteepIso25D readability; 52-54 for Side25D)
+        PitchLookOffsetY: number, -- Vertical offset on look target (default ~1.4-1.5)
     },
+    Side25DCameraDefaults: CameraDefaults?, -- Secondary flatter side-2.5D preset swapped live via F9 in Studio
     Atmosphere: {
         ClockTime: number,
         Brightness: number,
@@ -178,21 +180,27 @@ export type BiomePresentationDef = {
 }
 ```
 
-### Built-In Biome Presets
-- **`Act1_Forest`:** Washed-out, matte overcast twilight forest (`ClockTime = 17.4`, low saturation `-0.24`, muted slate-moss fog, soft dusk lighting).
-- **`Act2_Dungeon`:** Deeper muted stone-shadow crypt (`ClockTime = 20.5`, darker cool ambient, charcoal haze, higher contrast `0.14` for crisp silhouettes, tighter camera framing).
-- **`Default`:** Safe neutral overcast twilight fallback for future Vigil DLC acts.
+### Built-In Biome Presets (Steep Isometric 2.5D Default + Open Clearing Dimensions)
+- **Camera Defaults (`SteepIso25D` default; `Side25D` secondary via `F9` in Studio):**
+  - `Act1_Forest` & `Default`: `HeightY = 34`, `OffsetZ = 28`, `Fov = 46`, `PitchLookOffsetY = 1.5`, `LookAheadX = 3.0`, `LookAheadZ = 2.2` (~49.3° downward pitch from `+Z` toward `-Z`, 1:1 WASD screen axes).
+  - `Act2_Dungeon`: `HeightY = 32`, `OffsetZ = 26`, `Fov = 45`, `PitchLookOffsetY = 1.4`, `LookAheadX = 2.8`, `LookAheadZ = 2.0` (~49.7° downward pitch, slightly tighter crypt framing).
+- **Room Dimensions (Open Clearing Proportions for 360° Dodging):**
+  - `Act1_Forest` & `Default`: `Start = 56×40`, `Combat = 72×52`, `Elite = 82×58`, `Boss = 82×58`, `Campfire / Event / Puzzle = 58×44`.
+  - `Act2_Dungeon`: `Start = 54×38`, `Combat = 68×48`, `Elite = 78×54`, `Boss = 80×56`, `Campfire / Event / Puzzle = 56×42`.
+- **`Act1_Forest` Atmosphere:** Washed-out, matte overcast twilight forest (`ClockTime = 17.4`, low saturation `-0.24`, muted slate-moss fog, soft dusk lighting).
+- **`Act2_Dungeon` Atmosphere:** Deeper muted stone-shadow crypt (`ClockTime = 20.5`, darker cool ambient, charcoal haze, higher contrast `0.14` for crisp silhouettes).
+- **`Default` Atmosphere:** Safe neutral overcast twilight fallback for future Vigil DLC acts.
 
 ---
 
 ## 9. Blender MCP Export Checklist
 
 When authoring assets in Blender for drop-in import to Roblox Studio (`FBX` / `GLB`):
-1. **Scale & Units:** Author using Roblox stud scale (1 stud ≈ `0.28 m`; typical player character height ≈ `5.5` studs, standard weapon length `2.3–5.4` studs, room floor `64–114` studs X by `24–36` studs Z).
+1. **Scale & Units:** Author using Roblox stud scale (1 stud ≈ `0.28 m`; typical player character height ≈ `5.5` studs, standard weapon length `2.3–5.4` studs, open clearing floor `54–82` studs X by `38–58` studs Z).
 2. **Axis & Orientation:** Apply transforms (`Ctrl+A` Rotation & Scale) before export. Export with **Y Up** for Roblox:
    - Weapons: blade/tip extends along **`+Y`**, grip handle at origin.
    - Monsters: front face points along **`-Z`** in Roblox space, feet resting on **`Y = 0`**.
    - Arenas: entry on **`-X`**, exit on **`+X`**, backdrop strictly on **`-Z`**, main playable floor top surface at **`Y = 0`**, camera side **`+Z`** unobstructed.
    - Props: resting flush on **`Y = 0`**, front facing **`-Z`** (rotated to face `-X` by `Interact_Anchor`).
 3. **Art Direction:** Matte roughness (`0.75–0.95`), muted desaturated albedo (matching `Atmosphere` low-saturation presets), crisp low-poly silhouettes, and emissive/Neon accents reserved strictly for gameplay telegraphs, shrines, and active portals.
-4. **Post-Import Setup in Studio:** Place inside `ReplicatedStorage/Assets/<Category>/...`, assign `Model.PrimaryPart` and `Model.WorldPivot`, verify required `Attachment`s / `Markers` above, and test immediately in Play Mode (`F6` to step rooms, `F7` to toggle 2.5D vs orbit camera, `F8` to toggle presentation log).
+4. **Post-Import Setup in Studio:** Place inside `ReplicatedStorage/Assets/<Category>/...`, assign `Model.PrimaryPart` and `Model.WorldPivot`, verify required `Attachment`s / `Markers` above, and test immediately in Play Mode (`F6` to step rooms, `F7` to toggle free-cam orbit, `F8` to toggle presentation log, `F9` to swap `SteepIso25D` <-> `Side25D` camera presets).

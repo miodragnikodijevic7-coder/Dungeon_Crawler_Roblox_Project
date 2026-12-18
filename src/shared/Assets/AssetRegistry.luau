@@ -642,9 +642,11 @@ end
 
 local function computeArenaBounds(dims: BiomePresentationRegistry.RoomDimensions): (number, number, number, number)
 	local halfX = dims.LengthX * 0.5
-	local marginX = math.min(18, dims.LengthX * 0.26)
-	local boundHalfX = math.max(0, halfX - marginX)
-	local boundHalfZ = math.max(2.0, math.min(5.5, dims.DepthZ * 0.16))
+	local halfZ = dims.DepthZ * 0.5
+	local marginX = math.clamp(dims.LengthX * 0.22, 9.0, 15.0)
+	local marginZ = math.clamp(dims.DepthZ * 0.22, 6.0, 12.0)
+	local boundHalfX = math.max(4.0, halfX - marginX)
+	local boundHalfZ = math.max(4.0, halfZ - marginZ)
 	return -boundHalfX, boundHalfX, -boundHalfZ, boundHalfZ
 end
 
@@ -904,7 +906,7 @@ local function buildGrayboxArena(
 	local halfX = dims.LengthX * 0.5
 	local halfZ = dims.DepthZ * 0.5
 	local wallPadding = math.max(3, dims.WallPadding)
-	local maxSafeSpreadZ = math.max(2, halfZ - wallPadding - 1.5)
+	local maxSafeSpreadZ = math.max(4, halfZ - wallPadding - 2.0)
 	local spreadZ = math.min(dims.SpawnSpreadZ, maxSafeSpreadZ * 2)
 
 	local model = Instance.new("Model")
@@ -935,10 +937,10 @@ local function buildGrayboxArena(
 	})
 	model.PrimaryPart = floor
 
-	-- Subtle central path strip + edge curbs along X so 2.5D movement reads crisply.
+	-- Subtle central path strip + edge curbs along X so open-clearing entry -> exit reads crisply.
 	makePart({
 		Name = "CenterTrailStrip",
-		Size = Vector3.new(dims.LengthX - 2, 0.12, math.max(6, dims.DepthZ * 0.34)),
+		Size = Vector3.new(dims.LengthX - 2, 0.12, math.clamp(dims.DepthZ * 0.24, 7.0, 13.0)),
 		Color = palette.TrailColor,
 		Material = palette.TrailMaterial,
 		CanCollide = false,
@@ -966,9 +968,9 @@ local function buildGrayboxArena(
 		})
 	end
 
-	-- 2. Faux trail extensions on -X (entry) and +X (exit) so the room sits along a continuous path.
+	-- 2. Faux trail extensions on -X (entry) and +X (exit) so the clearing sits along a continuous path.
 	local trailLen = 28
-	local trailWidth = math.max(8, dims.DepthZ * 0.48)
+	local trailWidth = math.clamp(dims.DepthZ * 0.32, 10.0, 16.0)
 	for _, dirX in ipairs({ -1, 1 }) do
 		local extName = if dirX < 0 then "EntryTrailExtension" else "ExitTrailExtension"
 		makePart({
@@ -1069,8 +1071,8 @@ local function buildGrayboxArena(
 	local markers = ensureArenaMarkersContract(model, dims)
 
 	-- PlayerSpawn_1..3 on the -X entry side, spread gently in Z, facing +X.
-	local playerBaseX = -halfX + wallPadding + 5.0
-	local playerSpreadZ = math.min(spreadZ * 0.42, maxSafeSpreadZ * 0.75)
+	local playerBaseX = -halfX + wallPadding + 4.5
+	local playerSpreadZ = math.clamp(spreadZ * 0.24, 3.5, math.min(6.5, maxSafeSpreadZ * 0.45))
 	local playerSlots: { Vector3 } = {
 		Vector3.new(playerBaseX, 0, 0),
 		Vector3.new(playerBaseX - 2.0, 0, -playerSpreadZ),
@@ -1091,46 +1093,56 @@ local function buildGrayboxArena(
 	local primaryLedgeHeight = if #positiveElevations >= 1 then positiveElevations[1] else 0
 	local secondaryLedgeHeight = if #positiveElevations >= 2 then positiveElevations[2] else 0
 
-	-- EnemySpawn_1..6 on +X combat side, facing -X, with raised ledge(s) for Y-ignored auto-pitch ranged casts.
+	-- EnemySpawn_1..6 distributed across the wider open XZ clearing (keeping -X entry, +X exit,
+	-- -Z backdrop & raised ledges on the far half so +Z camera sightlines stay completely open).
 	local enemyZBand = math.min(spreadZ * 0.5, maxSafeSpreadZ)
 	local enemyCoords: { { X: number, Y: number, Z: number, HasLedge: boolean } }
 
 	if nodeType == "Start" then
 		-- Position EnemySpawn_1 (ground) and EnemySpawn_2 (elevated ledge) comfortably ahead of PlayerSpawn_1
-		-- so Studio Training Dummies sit naturally in frame on Play without overlapping the exit portal.
-		local s1X = math.min(playerBaseX + 14.0, -4.0)
-		local s2X = math.min(playerBaseX + 22.0, 4.0)
-		local s2Z = -math.min(4.8, enemyZBand)
+		-- so Studio Training Dummies sit cleanly in frame for melee, 360° XZ aim, and auto-pitch testing.
+		local s1X = math.min(playerBaseX + 15.0, -3.0)
+		local s2X = math.min(playerBaseX + 23.0, 5.5)
+		local s2Z = -math.min(8.5, enemyZBand * 0.72)
 		enemyCoords = {
 			{ X = s1X, Y = 0, Z = 0, HasLedge = false },
 			{ X = s2X, Y = primaryLedgeHeight, Z = s2Z, HasLedge = primaryLedgeHeight > 0 },
-			{ X = 10.0, Y = 0, Z = enemyZBand * 0.75, HasLedge = false },
-			{ X = 16.0, Y = 0, Z = -enemyZBand * 0.25, HasLedge = false },
-			{ X = 22.0, Y = 0, Z = -enemyZBand * 0.8, HasLedge = false },
-			{ X = 24.0, Y = 0, Z = enemyZBand * 0.7, HasLedge = false },
+			{ X = 6.0, Y = 0, Z = enemyZBand * 0.72, HasLedge = false },
+			{ X = 12.0, Y = 0, Z = -enemyZBand * 0.15, HasLedge = false },
+			{ X = 16.0, Y = 0, Z = -enemyZBand * 0.70, HasLedge = false },
+			{ X = 17.0, Y = 0, Z = enemyZBand * 0.62, HasLedge = false },
 		}
 	else
-		local enemyStartX = math.max(5.0, halfX * 0.14)
-		local enemyEndX = math.max(enemyStartX + 12.0, halfX - wallPadding - 7.5)
+		local enemyStartX = math.max(2.0, halfX * 0.06)
+		local enemyEndX = math.max(enemyStartX + 16.0, halfX - wallPadding - 8.5)
 		local midX = (enemyStartX + enemyEndX) * 0.5
 
 		enemyCoords = {
 			{ X = enemyStartX, Y = 0, Z = 0, HasLedge = false },
-			{ X = midX, Y = primaryLedgeHeight, Z = -enemyZBand * 0.78, HasLedge = primaryLedgeHeight > 0 },
-			{ X = enemyStartX + 4.5, Y = 0, Z = enemyZBand * 0.82, HasLedge = false },
-			{ X = midX + 3.0, Y = 0, Z = enemyZBand * 0.18, HasLedge = false },
-			{ X = enemyEndX - 2.0, Y = secondaryLedgeHeight, Z = -enemyZBand * 0.85, HasLedge = secondaryLedgeHeight > 0 },
-			{ X = enemyEndX, Y = 0, Z = enemyZBand * 0.72, HasLedge = false },
+			{ X = midX - 2.0, Y = primaryLedgeHeight, Z = -enemyZBand * 0.72, HasLedge = primaryLedgeHeight > 0 },
+			{ X = enemyStartX + 3.5, Y = 0, Z = enemyZBand * 0.68, HasLedge = false },
+			{ X = midX + 3.0, Y = 0, Z = enemyZBand * 0.16, HasLedge = false },
+			{ X = enemyEndX - 1.5, Y = secondaryLedgeHeight, Z = -enemyZBand * 0.68, HasLedge = secondaryLedgeHeight > 0 },
+			{ X = enemyEndX - 1.0, Y = 0, Z = enemyZBand * 0.66, HasLedge = false },
 		}
 	end
 
+	local ledgeMaxZ = math.max(2.0, halfZ - wallPadding - 4.5)
+	local ledgeMinX = -halfX + wallPadding + 4.5
+	local ledgeMaxX = math.max(ledgeMinX, halfX - wallPadding - 7.0)
+
 	local ledgeIndex = 0
 	for i, slot in ipairs(enemyCoords) do
-		local clampedX = math.clamp(slot.X, -halfX + wallPadding + 2, halfX - wallPadding - 4)
-		local clampedZ = math.clamp(slot.Z, -maxSafeSpreadZ, maxSafeSpreadZ)
+		local clampedX: number
+		local clampedZ: number
 		if slot.HasLedge and slot.Y > 0.5 then
+			clampedX = math.clamp(slot.X, ledgeMinX, ledgeMaxX)
+			clampedZ = math.clamp(slot.Z, -ledgeMaxZ, ledgeMaxZ)
 			ledgeIndex += 1
 			buildLedgePlatform(geometryFolder, string.format("RaisedLedge_%d", ledgeIndex), clampedX, clampedZ, slot.Y, palette)
+		else
+			clampedX = math.clamp(slot.X, -halfX + wallPadding + 2, halfX - wallPadding - 4)
+			clampedZ = math.clamp(slot.Z, -maxSafeSpreadZ, maxSafeSpreadZ)
 		end
 
 		local pos = Vector3.new(clampedX, slot.Y, clampedZ)
@@ -1140,7 +1152,7 @@ local function buildGrayboxArena(
 	end
 
 	-- Interact_Anchor (center-right for Event/Puzzle/Campfire props) facing -X toward entering party.
-	local interactPos = Vector3.new(math.min(8.0, halfX * 0.22), 0, -math.min(2.5, maxSafeSpreadZ * 0.4))
+	local interactPos = Vector3.new(math.min(6.0, halfX * 0.18), 0, -math.min(3.0, maxSafeSpreadZ * 0.25))
 	buildMarkerPart(
 		markers,
 		"Interact_Anchor",

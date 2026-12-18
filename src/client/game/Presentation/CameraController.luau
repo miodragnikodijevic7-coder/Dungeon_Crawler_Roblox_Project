@@ -1,16 +1,19 @@
 --!strict
 
--- Client 2.5D Angled Side-Follow Camera Controller:
---   - Drives Workspace.CurrentCamera (CameraType.Scriptable) from +Z looking toward -Z so A/D moves cleanly along X
---     and W/S moves smoothly in Z depth.
---   - Reads biome CameraDefaults from BiomePresentationRegistry and clamps focus X/Z inside Workspace/ActiveArena's
---     Markers/CameraBounds attributes (MinX, MaxX, MinZ, MaxZ).
+-- Client Steep Isometric 2.5D Camera Controller:
+--   - Drives Workspace.CurrentCamera (CameraType.Scriptable) from +Z looking toward -Z so WASD maps 1:1
+--     to screen axes and -Z backdrops remain cleanly open.
+--   - Defaults to Steep Isometric 2.5D (~49° downward pitch) via BiomePresentationRegistry and supports
+--     live Studio preset swapping via F9 (SteepIso25D <-> Side25D) with a 2-second corner toast.
+--   - Follows the local player smoothly in both X and Z with slight XZ velocity look-ahead and soft
+--     clamping to Workspace/ActiveArena's Markers/CameraBounds (MinX, MaxX, MinZ, MaxZ).
 --   - Applies subtle damped screen-shake impulses on WeaponCritical, PoiseBreak, and heavy DamageApplied.
---   - Exposes Studio debug orbit toggle (F7 in init.client.luau) to switch cleanly to default Roblox orbit camera.
+--   - Keeps F7 Studio free-cam toggle (bound in init.client.luau) to switch cleanly to Roblox orbit camera.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 
 local BiomePresentationRegistry = require(ReplicatedStorage.Shared.Assets.BiomePresentationRegistry)
@@ -24,18 +27,22 @@ type ArenaCameraBounds = {
 }
 
 local RENDER_STEP_NAME = "GameCamera25D"
+local TOAST_GUI_NAME = "CameraPresetToast"
 local FOCUS_SMOOTH_RATE = 7.5
-local LOOKAHEAD_SMOOTH_RATE = 3.2
-local PARAMS_SMOOTH_RATE = 4.0
+local LOOKAHEAD_SMOOTH_RATE = 3.8
+local PARAMS_SMOOTH_RATE = 5.0
+local SOFT_BOUND_SLACK = 2.5
 local TELEPORT_SNAP_DISTANCE = 20.0
 local SHAKE_DECAY_RATE = 2.6
 local MAX_SHAKE_POS_OFFSET = 0.72
 local MAX_SHAKE_ROLL_RAD = math.rad(1.35)
 local DEFAULT_ORBIT_FOV = 70
+local TOAST_DURATION_SECONDS = 2.0
 
 local _running = false
 local _debugOrbitEnabled = false
 local _needsSnap = true
+local _activePresetId: BiomePresentationRegistry.CameraPresetId = BiomePresentationRegistry.DefaultCameraPreset
 
 local _stateActId: string? = nil
 local _stateActIndex: number? = nil
@@ -43,12 +50,12 @@ local _lastRoomGeneration: number = -1
 local _lastKnownRootPos: Vector3? = nil
 
 local _currentFocus = Vector3.new(0, 3, 0)
-local _currentLookAheadX = 4.5
-local _facingSign = 1
-local _currentOffsetZ = 34
-local _currentHeightY = 15.5
-local _currentPitchOffsetY = 2.0
-local _currentFov = 54
+local _currentLookAheadX = 0
+local _currentLookAheadZ = 0
+local _currentOffsetZ = 28
+local _currentHeightY = 34
+local _currentPitchOffsetY = 1.5
+local _currentFov = 46
 
 local _shakeTrauma = 0
 local _shakeClock = 0
@@ -56,8 +63,16 @@ local _shakeClock = 0
 local _syncConn: RBXScriptConnection? = nil
 local _presentationConn: RBXScriptConnection? = nil
 local _workspaceAddedConn: RBXScriptConnection? = nil
+local _presetKeyConn: RBXScriptConnection? = nil
 local _arenaAttrConns: { RBXScriptConnection } = {}
 local _observedArena: Instance? = nil
+
+local _toastGui: ScreenGui? = nil
+local _toastFrame: Frame? = nil
+local _toastStroke: UIStroke? = nil
+local _toastTitleLabel: TextLabel? = nil
+local _toastDetailLabel: TextLabel? = nil
+local _toastSeq = 0
 
 local function disconnectArenaAttrConns(): ()
 	for _, conn in ipairs(_arenaAttrConns) do
@@ -72,6 +87,17 @@ local function addShakeImpulse(amount: number): ()
 		return
 	end
 	_shakeTrauma = math.clamp(_shakeTrauma + amount, 0, 1.0)
+end
+
+local function softClamp(value: number, minVal: number, maxVal: number, slack: number): number
+	if value < minVal then
+		local excess = minVal - value
+		return minVal - slack * (excess / (excess + slack))
+	elseif value > maxVal then
+		local excess = value - maxVal
+		return maxVal + slack * (excess / (excess + slack))
+	end
+	return value
 end
 
 local function getActiveArena(): Instance?
@@ -130,7 +156,135 @@ local function resolveCameraDefaults(arena: Instance?): BiomePresentationRegistr
 		end
 	end
 
-	return BiomePresentationRegistry:GetCameraDefaults(actId, actIndex)
+	return BiomePresentationRegistry:GetCameraDefaults(actId, actIndex, _activePresetId)
+end
+
+local function ensurePresetToastUi(): ()
+	if _toastGui ~= nil and _toastGui.Parent ~= nil and _toastFrame ~= nil then
+		return
+	end
+
+	local localPlayer = Players.LocalPlayer
+	if localPlayer == nil then
+		return
+	end
+	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	if playerGui == nil then
+		return
+	end
+
+	local existing = playerGui:FindFirstChild(TOAST_GUI_NAME)
+	if existing ~= nil then
+		existing:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = TOAST_GUI_NAME
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 40
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = playerGui
+
+	local frame = Instance.new("Frame")
+	frame.Name = "ToastCard"
+	frame.AnchorPoint = Vector2.new(1, 0)
+	frame.Position = UDim2.new(1, -16, 0, 14)
+	frame.Size = UDim2.fromOffset(304, 50)
+	frame.BackgroundColor3 = Color3.fromRGB(16, 20, 28)
+	frame.BackgroundTransparency = 0.12
+	frame.BorderSizePixel = 0
+	frame.Visible = false
+	frame.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = frame
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(95, 212, 255)
+	stroke.Thickness = 1.4
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Parent = frame
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.Name = "Title"
+	titleLbl.Position = UDim2.fromOffset(12, 6)
+	titleLbl.Size = UDim2.new(1, -24, 0, 18)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Font = Enum.Font.GothamBlack
+	titleLbl.Text = ""
+	titleLbl.TextColor3 = Color3.fromRGB(238, 242, 248)
+	titleLbl.TextSize = 12
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Parent = frame
+
+	local detailLbl = Instance.new("TextLabel")
+	detailLbl.Name = "Detail"
+	detailLbl.Position = UDim2.fromOffset(12, 25)
+	detailLbl.Size = UDim2.new(1, -24, 0, 18)
+	detailLbl.BackgroundTransparency = 1
+	detailLbl.Font = Enum.Font.GothamMedium
+	detailLbl.Text = ""
+	detailLbl.TextColor3 = Color3.fromRGB(164, 186, 212)
+	detailLbl.TextSize = 11
+	detailLbl.TextXAlignment = Enum.TextXAlignment.Left
+	detailLbl.Parent = frame
+
+	_toastGui = gui
+	_toastFrame = frame
+	_toastStroke = stroke
+	_toastTitleLabel = titleLbl
+	_toastDetailLabel = detailLbl
+end
+
+local function showPresetToast(
+	presetId: BiomePresentationRegistry.CameraPresetId,
+	defaults: BiomePresentationRegistry.CameraDefaults
+): ()
+	ensurePresetToastUi()
+	local frame = _toastFrame
+	local titleLbl = _toastTitleLabel
+	local detailLbl = _toastDetailLabel
+	if frame == nil or titleLbl == nil or detailLbl == nil then
+		return
+	end
+
+	local accent = if presetId == BiomePresentationRegistry.DefaultCameraPreset
+		then Color3.fromRGB(95, 212, 255)
+		else Color3.fromRGB(245, 174, 86)
+
+	if _toastStroke ~= nil then
+		_toastStroke.Color = accent
+	end
+	titleLbl.Text = string.format("CAMERA: %s  (F9)", presetId)
+	titleLbl.TextColor3 = accent
+	detailLbl.Text = string.format(
+		"HeightY %.1f  |  OffsetZ %.1f  |  FOV %.0f",
+		defaults.HeightY,
+		defaults.OffsetZ,
+		defaults.Fov
+	)
+
+	frame.Visible = true
+	_toastSeq += 1
+	local capturedSeq = _toastSeq
+	task.delay(TOAST_DURATION_SECONDS, function()
+		if _toastSeq == capturedSeq and _toastFrame ~= nil and _toastFrame.Parent ~= nil then
+			_toastFrame.Visible = false
+		end
+	end)
+end
+
+local function destroyPresetToastUi(): ()
+	_toastSeq += 1
+	if _toastGui ~= nil then
+		_toastGui:Destroy()
+		_toastGui = nil
+	end
+	_toastFrame = nil
+	_toastStroke = nil
+	_toastTitleLabel = nil
+	_toastDetailLabel = nil
 end
 
 local function observeArenaInstance(arena: Instance?): ()
@@ -147,7 +301,6 @@ local function observeArenaInstance(arena: Instance?): ()
 	if typeof(genAttr) == "number" and genAttr ~= _lastRoomGeneration then
 		_lastRoomGeneration = genAttr
 		_needsSnap = true
-		_facingSign = 1
 	end
 
 	table.insert(
@@ -157,7 +310,6 @@ local function observeArenaInstance(arena: Instance?): ()
 			if typeof(nextGen) == "number" and nextGen ~= _lastRoomGeneration then
 				_lastRoomGeneration = nextGen
 				_needsSnap = true
-				_facingSign = 1
 			end
 		end)
 	)
@@ -193,6 +345,34 @@ local function restoreDefaultOrbitCamera(): ()
 	end
 end
 
+local function computeVelocityLookAhead(
+	hrp: BasePart,
+	humanoid: Humanoid?,
+	defaults: BiomePresentationRegistry.CameraDefaults
+): (number, number)
+	local moveSpeed = if humanoid ~= nil and humanoid.WalkSpeed > 1 then humanoid.WalkSpeed else 16
+	local vel = hrp.AssemblyLinearVelocity
+	local velX = vel.X
+	local velZ = vel.Z
+	local speedXZ = math.sqrt(velX * velX + velZ * velZ)
+
+	if speedXZ < 0.75 and humanoid ~= nil and humanoid.MoveDirection.Magnitude > 0.1 then
+		velX = humanoid.MoveDirection.X * moveSpeed
+		velZ = humanoid.MoveDirection.Z * moveSpeed
+		speedXZ = math.sqrt(velX * velX + velZ * velZ)
+	end
+
+	if speedXZ < 0.75 then
+		return 0, 0
+	end
+
+	local normX = math.clamp(velX / moveSpeed, -1, 1)
+	local normZ = math.clamp(velZ / moveSpeed, -1, 1)
+	local maxAheadX = defaults.LookAheadX
+	local maxAheadZ = defaults.LookAheadZ or 0
+	return normX * maxAheadX, normZ * maxAheadZ
+end
+
 local function updateCamera(dt: number): ()
 	if not _running or _debugOrbitEnabled then
 		return
@@ -208,7 +388,7 @@ local function updateCamera(dt: number): ()
 		observeArenaInstance(arena)
 	end
 
-	local hrp, _ = getLocalRootPart()
+	local hrp, humanoid = getLocalRootPart()
 	if hrp == nil then
 		return
 	end
@@ -224,29 +404,22 @@ local function updateCamera(dt: number): ()
 	-- Snap smoothly on room transitions or large teleports so the camera never sweeps through void space.
 	if _lastKnownRootPos ~= nil and (rootPos - _lastKnownRootPos).Magnitude > TELEPORT_SNAP_DISTANCE then
 		_needsSnap = true
-		_facingSign = 1
 	end
 	_lastKnownRootPos = rootPos
 
-	-- Track horizontal facing sign gently for subtle X look-ahead along the 2.5D corridor.
-	local lookX = hrp.CFrame.LookVector.X
-	if math.abs(lookX) > 0.25 then
-		_facingSign = if lookX >= 0 then 1 else -1
-	end
-	local targetLookAheadX = _facingSign * defaults.LookAheadX
-
-	local rawTargetX = rootPos.X + targetLookAheadX
-	local rawTargetZ = rootPos.Z
-	if bounds ~= nil then
-		rawTargetX = math.clamp(rawTargetX, bounds.MinX, bounds.MaxX)
-		rawTargetZ = math.clamp(rawTargetZ, bounds.MinZ, bounds.MaxZ)
-	end
-	local targetFocus = Vector3.new(rawTargetX, rootPos.Y, rawTargetZ)
+	local targetLookAheadX, targetLookAheadZ = computeVelocityLookAhead(hrp, humanoid, defaults)
 
 	if _needsSnap then
 		_needsSnap = false
-		_currentFocus = targetFocus
-		_currentLookAheadX = targetLookAheadX
+		_currentLookAheadX = 0
+		_currentLookAheadZ = 0
+		local snapX = rootPos.X
+		local snapZ = rootPos.Z
+		if bounds ~= nil then
+			snapX = softClamp(snapX, bounds.MinX, bounds.MaxX, SOFT_BOUND_SLACK)
+			snapZ = softClamp(snapZ, bounds.MinZ, bounds.MaxZ, SOFT_BOUND_SLACK)
+		end
+		_currentFocus = Vector3.new(snapX, rootPos.Y, snapZ)
 		_currentOffsetZ = defaults.OffsetZ
 		_currentHeightY = defaults.HeightY
 		_currentPitchOffsetY = defaults.PitchLookOffsetY
@@ -258,11 +431,13 @@ local function updateCamera(dt: number): ()
 		local paramAlpha = 1 - math.exp(-PARAMS_SMOOTH_RATE * safeDt)
 
 		_currentLookAheadX += (targetLookAheadX - _currentLookAheadX) * lookAlpha
+		_currentLookAheadZ += (targetLookAheadZ - _currentLookAheadZ) * lookAlpha
+
 		local desiredX = rootPos.X + _currentLookAheadX
-		local desiredZ = rootPos.Z
+		local desiredZ = rootPos.Z + _currentLookAheadZ
 		if bounds ~= nil then
-			desiredX = math.clamp(desiredX, bounds.MinX, bounds.MaxX)
-			desiredZ = math.clamp(desiredZ, bounds.MinZ, bounds.MaxZ)
+			desiredX = softClamp(desiredX, bounds.MinX, bounds.MaxX, SOFT_BOUND_SLACK)
+			desiredZ = softClamp(desiredZ, bounds.MinZ, bounds.MaxZ, SOFT_BOUND_SLACK)
 		end
 
 		local smoothedDesired = Vector3.new(desiredX, rootPos.Y, desiredZ)
@@ -286,7 +461,7 @@ local function updateCamera(dt: number): ()
 		_shakeTrauma = math.max(0, _shakeTrauma - dt * SHAKE_DECAY_RATE)
 	end
 
-	-- Position camera on +Z looking strictly toward -Z so A/D maps to -X/+X and W/S maps to -Z/+Z.
+	-- Position camera on +Z looking strictly toward -Z so WASD maps 1:1 to screen axes (-X/+X, -Z/+Z).
 	local camPos = Vector3.new(
 		_currentFocus.X,
 		_currentFocus.Y + _currentHeightY,
@@ -331,7 +506,6 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 		end
 	elseif eventType == "ArenaLoaded" then
 		_needsSnap = true
-		_facingSign = 1
 	end
 end
 
@@ -359,6 +533,44 @@ local CameraController = {}
 
 function CameraController:AddShake(intensity: number): ()
 	addShakeImpulse(intensity)
+end
+
+function CameraController:GetActivePreset(): BiomePresentationRegistry.CameraPresetId
+	return _activePresetId
+end
+
+function CameraController:SetPreset(
+	presetId: BiomePresentationRegistry.CameraPresetId,
+	showToast: boolean?
+): BiomePresentationRegistry.CameraDefaults
+	_activePresetId = presetId
+	if _debugOrbitEnabled then
+		_debugOrbitEnabled = false
+		_needsSnap = true
+	end
+	local defaults = resolveCameraDefaults(getActiveArena())
+	if showToast == true then
+		showPresetToast(_activePresetId, defaults)
+	end
+	return defaults
+end
+
+function CameraController:TogglePreset(): (BiomePresentationRegistry.CameraPresetId, BiomePresentationRegistry.CameraDefaults)
+	local nextPreset: BiomePresentationRegistry.CameraPresetId =
+		if _activePresetId == BiomePresentationRegistry.DefaultCameraPreset
+		then BiomePresentationRegistry.Side25DCameraPreset
+		else BiomePresentationRegistry.DefaultCameraPreset
+	local defaults = CameraController:SetPreset(nextPreset, true)
+	print(
+		string.format(
+			"[CameraController] Preset: %s (HeightY=%.1f, OffsetZ=%.1f, FOV=%.0f)",
+			nextPreset,
+			defaults.HeightY,
+			defaults.OffsetZ,
+			defaults.Fov
+		)
+	)
+	return nextPreset, defaults
 end
 
 function CameraController:IsDebugOrbitEnabled(): boolean
@@ -389,7 +601,7 @@ function CameraController:Start(): ()
 	end
 	_running = true
 	_needsSnap = true
-	_facingSign = 1
+	_activePresetId = BiomePresentationRegistry.DefaultCameraPreset
 
 	local existingArena = getActiveArena()
 	if existingArena ~= nil then
@@ -400,13 +612,23 @@ function CameraController:Start(): ()
 		if child.Name == "ActiveArena" then
 			observeArenaInstance(child)
 			_needsSnap = true
-			_facingSign = 1
 		end
 	end)
 
 	local gameRemotes = Remotes.GetGameRemotes()
 	_syncConn = gameRemotes.RunStateSync.OnClientEvent:Connect(handleRunStateSync)
 	_presentationConn = gameRemotes.PresentationEvent.OnClientEvent:Connect(handlePresentationEvent)
+
+	if RunService:IsStudio() then
+		_presetKeyConn = UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessedEvent: boolean)
+			if gameProcessedEvent or UserInputService:GetFocusedTextBox() ~= nil then
+				return
+			end
+			if input.KeyCode == Enum.KeyCode.F9 then
+				CameraController:TogglePreset()
+			end
+		end)
+	end
 
 	RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value + 1, updateCamera)
 end
@@ -433,7 +655,12 @@ function CameraController:Stop(): ()
 		_workspaceAddedConn:Disconnect()
 		_workspaceAddedConn = nil
 	end
+	if _presetKeyConn ~= nil then
+		_presetKeyConn:Disconnect()
+		_presetKeyConn = nil
+	end
 	disconnectArenaAttrConns()
+	destroyPresetToastUi()
 
 	_shakeTrauma = 0
 	restoreDefaultOrbitCamera()

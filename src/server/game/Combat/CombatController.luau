@@ -7,22 +7,25 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local ServerScriptService = game:GetService("ServerScriptService")
 
-local CombatConstants = require(ReplicatedStorage.Shared.Config.CombatConstants)
-local ContentRegistry = require(ReplicatedStorage.Shared.Content.ContentRegistry)
 local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
 local CombatTypes = require(ReplicatedStorage.Shared.Types.CombatTypes)
-local ContentTypes = require(ReplicatedStorage.Shared.Types.ContentTypes)
 
 local EntityManager = require(ServerScriptService.Shared.EntityManager)
 local PresentationBus = require(ServerScriptService.Shared.PresentationBus)
 local Services = require(ServerScriptService.Shared.Services)
 
+local AbilityContext = require(script.Parent.AbilityContext)
 local AnimationTimingProvider = require(script.Parent.AnimationTimingProvider)
+local CombatScheduler = require(script.Parent.CombatScheduler)
 local DamagePipeline = require(script.Parent.DamagePipeline)
 local DefenseService = require(script.Parent.DefenseService)
 local HitboxService = require(script.Parent.HitboxService)
 local ManaService = require(script.Parent.ManaService)
+local MotionService = require(script.Parent.MotionService)
+local StatusEffectService = require(script.Parent.StatusEffectService)
 local WeaponComboEngine = require(script.Parent.WeaponComboEngine)
+
+local ScrollService = require(script.Parent.Parent.Systems.ScrollService)
 
 export type CombatIntentKind = "M1" | "M2" | "Dash" | "Parry" | "Scroll1" | "Scroll2"
 
@@ -104,12 +107,8 @@ local function runWithScopedNow(now: number, fn: () -> ()): ()
 	end
 end
 
-type LiveCombatAPI = CombatTypes.CombatAPI & {
-	LaunchProjectile: (self: CombatTypes.CombatAPI, request: HitboxService.ProjectileLaunchRequest) -> boolean,
-}
-
 local function buildCombatAPI(): CombatTypes.CombatAPI
-	local api: LiveCombatAPI = {
+	local api: CombatTypes.CombatAPI = {
 		ApplyDamage = function(_self: CombatTypes.CombatAPI, packet: CombatTypes.DamagePacket): CombatTypes.DamageResult
 			return DamagePipeline:ApplyDamage(packet, getNow(nil))
 		end,
@@ -125,12 +124,20 @@ local function buildCombatAPI(): CombatTypes.CombatAPI
 
 		LaunchProjectile = function(
 			_self: CombatTypes.CombatAPI,
-			request: HitboxService.ProjectileLaunchRequest
+			request: CombatTypes.ProjectileLaunchRequest
 		): boolean
 			if not HitboxService:HasLiveAdapter() then
 				return false
 			end
 			return HitboxService:LaunchProjectile(request)
+		end,
+
+		CreateContext = function(
+			selfApi: CombatTypes.CombatAPI,
+			source: CombatTypes.Entity,
+			meta: CombatTypes.AbilityContextMeta?
+		): CombatTypes.AbilityContext
+			return AbilityContext.new(source, selfApi, meta)
 		end,
 
 		SpendMana = function(_self: CombatTypes.CombatAPI, entity: CombatTypes.Entity, amount: number): boolean
@@ -228,108 +235,6 @@ local function buildCombatAPI(): CombatTypes.CombatAPI
 	return api
 end
 
-local function executeFallbackScroll(
-	entity: CombatTypes.Entity,
-	slotIndex: number,
-	payload: CombatIntentPayload?,
-	currentTime: number,
-	api: CombatTypes.CombatAPI
-): (boolean, string?, CombatTypes.ScrollCastContext?)
-	if slotIndex < 1 or slotIndex > CombatConstants.MaxScrollSlots then
-		return false, "InvalidScrollSlot", nil
-	end
-
-	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime)
-	if not canAct then
-		return false, blockReason, nil
-	end
-
-	local scrollId = entity.Equipped.ScrollIds[slotIndex]
-	if scrollId == nil or scrollId == "" then
-		return false, "NoScrollEquipped", nil
-	end
-
-	if ContentRegistry:GetCategory(scrollId) ~= "Scrolls" then
-		return false, "ScrollNotFound", nil
-	end
-
-	local rawDef = ContentRegistry:GetById(scrollId)
-	if rawDef == nil then
-		return false, "ScrollNotFound", nil
-	end
-	local scrollDef = rawDef :: ContentTypes.ScrollDef
-
-	local cooldownKey = "Scroll:" .. scrollDef.Id
-	if (entity.Cooldowns[cooldownKey] or 0) > currentTime then
-		return false, "OnCooldown", nil
-	end
-
-	local presentation: CombatTypes.PresentationKeys = if scrollDef.Presentation ~= nil
-		then {
-			AnimKey = scrollDef.Presentation.AnimKey,
-			VfxKey = scrollDef.Presentation.VfxKey,
-			SfxKey = scrollDef.Presentation.SfxKey,
-		}
-		else {
-			AnimKey = "Scroll_Cast",
-			VfxKey = "Scroll_Burst",
-			SfxKey = "Scroll_Cast",
-		}
-
-	local ctx: CombatTypes.ScrollCastContext = {
-		Caster = entity,
-		ScrollId = scrollDef.Id,
-		ScrollClassPool = table.clone(scrollDef.ClassPool),
-		ScrollTier = entity.Equipped.ScrollTiers[scrollDef.Id] or 1,
-		SlotIndex = slotIndex,
-		ManaCost = scrollDef.ManaCost,
-		Cooldown = scrollDef.Cooldown,
-		PowerMult = 1.0,
-		TargetPosition = if payload ~= nil then payload.TargetPosition else nil,
-		Cancelled = false,
-		Presentation = presentation,
-		Tags = {},
-	}
-
-	entity.Bus.ModifyScrollCast:Run(ctx)
-	if ctx.Cancelled then
-		return false, "Cancelled", ctx
-	end
-
-	if ctx.ManaCost > 0 and not ManaService:SpendMana(entity, ctx.ManaCost) then
-		return false, "InsufficientMana", ctx
-	end
-
-	local cdr = math.clamp(entity.CooldownReduction, 0, 0.80)
-	local effectiveCooldown = math.max(0, ctx.Cooldown * (1 - cdr))
-	entity.Cooldowns[cooldownKey] = currentTime + effectiveCooldown
-	ManaService:MarkInCombat(entity, currentTime)
-	entity.CombatState = "Casting"
-
-	if scrollDef.OnCast ~= nil then
-		scrollDef.OnCast(ctx, api)
-	end
-
-	entity.Bus.OnScrollCast:Emit(ctx)
-
-	PresentationBus:Emit("ScrollCast", {
-		EntityId = entity.Id,
-		ScrollId = scrollDef.Id,
-		SlotIndex = slotIndex,
-		ManaCost = ctx.ManaCost,
-		Cooldown = effectiveCooldown,
-		AnimKey = ctx.Presentation.AnimKey,
-		VfxKey = ctx.Presentation.VfxKey,
-		SfxKey = ctx.Presentation.SfxKey,
-	})
-
-	if entity.CombatState == "Casting" then
-		entity.CombatState = "Idle"
-	end
-
-	return true, nil, ctx
-end
-
 local function coerceRemotePayload(raw: unknown): CombatIntentPayload?
 	if typeof(raw) ~= "table" then
 		return nil
@@ -367,6 +272,10 @@ function CombatController:Init(options: InitOptions?): CombatTypes.CombatAPI
 	DefenseService:SetClock(clockProxy)
 	DamagePipeline:SetClock(clockProxy)
 	WeaponComboEngine:SetClock(clockProxy)
+	StatusEffectService:SetClock(clockProxy)
+	CombatScheduler:SetClock(clockProxy)
+	MotionService:SetClock(clockProxy)
+	ScrollService:SetClock(clockProxy)
 
 	local api = CombatController:GetCombatAPI()
 	Services:SetCombatAPI(api)
@@ -374,6 +283,8 @@ function CombatController:Init(options: InitOptions?): CombatTypes.CombatAPI
 	local runBus = if options ~= nil and options.RunBus ~= nil then options.RunBus else Services.RunBus
 	if runBus ~= nil then
 		ManaService:BindRunBus(runBus)
+		CombatScheduler:BindRunBus(runBus)
+		MotionService:BindRunBus(runBus)
 	end
 
 	if options ~= nil and options.BindRemote == true and RunService:IsServer() then
@@ -409,6 +320,10 @@ function CombatController:SetClock(clockFn: (() -> number)?): ()
 	DefenseService:SetClock(proxy)
 	DamagePipeline:SetClock(proxy)
 	WeaponComboEngine:SetClock(proxy)
+	StatusEffectService:SetClock(proxy)
+	CombatScheduler:SetClock(proxy)
+	MotionService:SetClock(proxy)
+	ScrollService:SetClock(proxy)
 end
 
 function CombatController:SetScrollHandler(handler: ScrollHandler?): ()
@@ -428,6 +343,9 @@ end
 
 function CombatController:UnregisterEntity(entity: CombatTypes.Entity): ()
 	HitboxService:CancelEntityHitboxes(entity.Id)
+	StatusEffectService:ClearEntity(entity.Id)
+	CombatScheduler:CancelEntity(entity.Id)
+	MotionService:ClearEntity(entity.Id)
 	ManaService:UnsubscribeEntity(entity)
 	DefenseService:ClearEntity(entity.Id)
 	WeaponComboEngine:UnequipWeapon(entity)
@@ -442,6 +360,9 @@ function CombatController:Tick(dt: number, now: number?): ()
 	local currentTime = getNow(now)
 	runWithScopedNow(currentTime, function()
 		DefenseService:Step(currentTime)
+		StatusEffectService:Tick(dt, currentTime)
+		CombatScheduler:Tick(dt, currentTime)
+		MotionService:Tick(dt, currentTime)
 		ManaService:Tick(dt, currentTime)
 	end)
 end
@@ -495,19 +416,29 @@ function CombatController:HandleIntent(
 				Data = res,
 			}
 		elseif intent == "M2" then
-			local res = WeaponComboEngine:ExecuteM2(
-				entity,
-				if payload ~= nil then payload.Origin else nil,
-				currentTime,
-				api,
-				targetPosition
-			)
-			result = {
-				Accepted = res.Success,
-				Intent = intent,
-				Reason = res.Reason,
-				Data = res,
-			}
+			local canCastM2, m2BlockReason = DefenseService:CanPerformAction(entity, currentTime, "M2")
+			if not canCastM2 then
+				result = {
+					Accepted = false,
+					Intent = intent,
+					Reason = m2BlockReason,
+					Data = nil,
+				}
+			else
+				local res = WeaponComboEngine:ExecuteM2(
+					entity,
+					if payload ~= nil then payload.Origin else nil,
+					currentTime,
+					api,
+					targetPosition
+				)
+				result = {
+					Accepted = res.Success,
+					Intent = intent,
+					Reason = res.Reason,
+					Data = res,
+				}
+			end
 		elseif intent == "Dash" then
 			local ok, ctx, reason = DefenseService:TryDash(
 				entity,
@@ -534,7 +465,7 @@ function CombatController:HandleIntent(
 		elseif intent == "Scroll1" or intent == "Scroll2" then
 			local slotIndex = if intent == "Scroll1" then 1 else 2
 			if _scrollHandler ~= nil then
-				local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime)
+				local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime, "Scroll")
 				if not canAct then
 					result = {
 						Accepted = false,
@@ -555,7 +486,7 @@ function CombatController:HandleIntent(
 					}
 				end
 			else
-				local ok, reason, ctx = executeFallbackScroll(entity, slotIndex, payload, currentTime, api)
+				local ok, reason, ctx = ScrollService:CastScroll(entity, slotIndex, targetPosition, currentTime)
 				result = {
 					Accepted = ok,
 					Intent = intent,
@@ -582,7 +513,11 @@ function CombatController:Reset(): ()
 
 	WeaponComboEngine:Reset()
 	DefenseService:Reset()
+	StatusEffectService:Reset()
+	CombatScheduler:Reset()
+	MotionService:Reset()
 	ManaService:Reset()
+	ScrollService:SetClock(nil)
 	DamagePipeline:SetClock(nil)
 	AnimationTimingProvider:Reset()
 	HitboxService:SetLiveAdapter(nil)

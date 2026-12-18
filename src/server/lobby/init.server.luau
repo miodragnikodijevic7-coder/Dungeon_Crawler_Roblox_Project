@@ -7,8 +7,11 @@
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local ServerScriptService = game:GetService("ServerScriptService")
 
+local ContentIds = require(ReplicatedStorage.Shared.Config.ContentIds)
+local PlaceIds = require(ReplicatedStorage.Shared.Config.PlaceIds)
 local ContentRegistry = require(ReplicatedStorage.Shared.Content.ContentRegistry)
 local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
 local ContentTypes = require(ReplicatedStorage.Shared.Types.ContentTypes)
@@ -18,8 +21,36 @@ local RunTypes = require(ReplicatedStorage.Shared.Types.RunTypes)
 local DataService = require(ServerScriptService.Shared.DataService)
 local PackService = require(ServerScriptService.Shared.PackService)
 local PresentationBus = require(ServerScriptService.Shared.PresentationBus)
+local TeleportAdapter = require(ServerScriptService.Shared.TeleportAdapter)
 
-local LoadoutService = require(script.LoadoutService)
+type LoadoutServiceApi = {
+	SetLoadout: (
+		self: LoadoutServiceApi,
+		player: ProfileTypes.PlayerRef,
+		loadout: RunTypes.PlayerLoadout
+	) -> (boolean, RunTypes.PlayerLoadout?, string?),
+	SetClass: (
+		self: LoadoutServiceApi,
+		player: ProfileTypes.PlayerRef,
+		classId: string
+	) -> (boolean, RunTypes.PlayerLoadout?, string?),
+	SetRace: (
+		self: LoadoutServiceApi,
+		player: ProfileTypes.PlayerRef,
+		raceId: string
+	) -> (boolean, RunTypes.PlayerLoadout?, string?),
+	SetStarterWeapon: (
+		self: LoadoutServiceApi,
+		player: ProfileTypes.PlayerRef,
+		weaponId: string
+	) -> (boolean, RunTypes.PlayerLoadout?, string?),
+	GetLoadout: (
+		self: LoadoutServiceApi,
+		player: ProfileTypes.PlayerRef
+	) -> (RunTypes.PlayerLoadout?, string?),
+}
+
+local LoadoutService = (require(script.LoadoutService) :: unknown) :: LoadoutServiceApi
 local MetaShopService = require(script.MetaShopService)
 local PartyService = require(script.PartyService)
 local TeleportHandoffController = require(script.TeleportHandoffController)
@@ -42,6 +73,24 @@ type SerializedPartySnapshot = {
 	Config: RunTypes.LobbyConfig,
 	Members: { SerializedPartyMember },
 	IsLaunching: boolean,
+}
+
+type OpenPartySummary = {
+	PartyId: string,
+	HostUserId: number,
+	HostName: string,
+	ActId: string,
+	EnabledPackIds: { string },
+	MemberCount: number,
+	MaxPlayers: number,
+}
+
+type RegisteredPackSnapshot = {
+	Id: string,
+	Name: string,
+	Description: string,
+	IsBase: boolean,
+	Owned: boolean,
 }
 
 type ActionFeedback = {
@@ -103,10 +152,111 @@ local function serializeParty(party: PartyService.PartyState?): SerializedPartyS
 	}
 end
 
+local function collectPackMetadataForPlayer(
+	player: Player
+): ({ [string]: boolean }, { RegisteredPackSnapshot })
+	local packIdSet: { [string]: boolean } = {
+		[ContentIds.Packs.Base] = true,
+	}
+	if PackService:GetPack(ContentIds.Packs.DLC_TestPack) ~= nil then
+		packIdSet[ContentIds.Packs.DLC_TestPack] = true
+	end
+
+	for _, def in ipairs(ContentRegistry:Query({})) do
+		if def.PackId ~= "" then
+			packIdSet[def.PackId] = true
+		end
+		local reqPack = def.Unlock.RequiredPackId
+		if reqPack ~= nil and reqPack ~= "" then
+			packIdSet[reqPack] = true
+		end
+	end
+
+	local packIds: { string } = {}
+	for packId in pairs(packIdSet) do
+		table.insert(packIds, packId)
+	end
+	table.sort(packIds, function(a: string, b: string): boolean
+		if a == ContentIds.Packs.Base then
+			return true
+		end
+		if b == ContentIds.Packs.Base then
+			return false
+		end
+		return a < b
+	end)
+
+	local ownedPackIds: { [string]: boolean } = {}
+	local registeredPacks: { RegisteredPackSnapshot } = {}
+
+	for _, packId in ipairs(packIds) do
+		local packDef = PackService:GetPack(packId)
+		local owns = PackService:PlayerOwnsPack(player, packId)
+		ownedPackIds[packId] = owns
+
+		table.insert(registeredPacks, {
+			Id = packId,
+			Name = if packDef ~= nil then packDef.Name else packId,
+			Description = if packDef ~= nil then packDef.Description else "Registered Vigil / Effigy content pack.",
+			IsBase = if packDef ~= nil then packDef.IsBase else (packId == ContentIds.Packs.Base),
+			Owned = owns,
+		})
+	end
+
+	return ownedPackIds, registeredPacks
+end
+
+local function collectOpenParties(): { OpenPartySummary }
+	local seen: { [string]: boolean } = {}
+	local out: { OpenPartySummary } = {}
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		local party = PartyService:GetPartyForPlayer(p)
+		if party ~= nil and not party.IsLaunching and not seen[party.PartyId] then
+			seen[party.PartyId] = true
+			local hostMember = party.Members[party.HostUserId]
+			table.insert(out, {
+				PartyId = party.PartyId,
+				HostUserId = party.HostUserId,
+				HostName = if hostMember ~= nil then hostMember.Name else ("User_" .. tostring(party.HostUserId)),
+				ActId = party.Config.ActId,
+				EnabledPackIds = table.clone(party.Config.EnabledPackIds),
+				MemberCount = #party.MemberOrder,
+				MaxPlayers = party.Config.MaxPlayers,
+			})
+		end
+	end
+
+	table.sort(out, function(a: OpenPartySummary, b: OpenPartySummary): boolean
+		return a.HostName < b.HostName
+	end)
+
+	return out
+end
+
+local function clonePendingPackUnlocks(
+	source: { [string]: { [string]: boolean } }
+): { [string]: { [string]: boolean } }
+	local out: { [string]: { [string]: boolean } } = {}
+	for packId, bucket in pairs(source) do
+		local copy: { [string]: boolean } = {}
+		for contentId, flag in pairs(bucket) do
+			if flag then
+				copy[contentId] = true
+			end
+		end
+		if next(copy) ~= nil then
+			out[packId] = copy
+		end
+	end
+	return out
+end
+
 local function syncPlayerState(
 	player: Player,
 	feedback: ActionFeedback?,
-	catalogOverride: { MetaShopService.MetaShopCatalogEntry }?
+	catalogOverride: { MetaShopService.MetaShopCatalogEntry }?,
+	extraFields: { [string]: unknown }?
 ): ()
 	if player.Parent ~= Players then
 		return
@@ -114,6 +264,7 @@ local function syncPlayerState(
 
 	local profile = DataService:GetProfile(player)
 	local party = PartyService:GetPartyForPlayer(player)
+	local ownedPackIds, registeredPacks = collectPackMetadataForPlayer(player)
 
 	local profileSnapshot: { [string]: unknown }? = nil
 	if profile ~= nil then
@@ -121,9 +272,10 @@ local function syncPlayerState(
 		for id, flag in pairs(profile.UnlockedIds) do
 			unlockedCopy[id] = flag
 		end
-		profileSnapshot = {
+		local snap: { [string]: unknown } = {
 			AetherShards = profile.AetherShards,
 			UnlockedIds = unlockedCopy,
+			PendingPackUnlocks = clonePendingPackUnlocks(profile.PendingPackUnlocks),
 			SavedLoadout = {
 				ClassId = profile.SavedLoadout.ClassId,
 				RaceId = profile.SavedLoadout.RaceId,
@@ -131,20 +283,45 @@ local function syncPlayerState(
 			},
 			Stats = table.clone(profile.Stats),
 		}
+		profileSnapshot = snap
 	end
 
-	lobbyRemotes.LobbyStateSync:FireClient(player, {
+	local payload: { [string]: unknown } = {
 		Profile = profileSnapshot,
 		Party = serializeParty(party),
 		Catalog = catalogOverride,
 		Feedback = feedback,
-	})
+		OwnedPackIds = ownedPackIds,
+		RegisteredPacks = registeredPacks,
+		OpenParties = collectOpenParties(),
+		IsStudio = RunService:IsStudio(),
+	}
+
+	if extraFields ~= nil then
+		for k, v in pairs(extraFields) do
+			payload[k] = v
+		end
+	end
+
+	lobbyRemotes.LobbyStateSync:FireClient(player, payload)
 end
 
-local function syncPartyPlayers(memberRefs: { ProfileTypes.PlayerRef }, feedback: ActionFeedback?): ()
+local function syncPartyPlayers(
+	memberRefs: { ProfileTypes.PlayerRef },
+	feedback: ActionFeedback?,
+	extraFields: { [string]: unknown }?
+): ()
 	for _, memberRef in ipairs(memberRefs) do
 		if typeof(memberRef) == "Instance" and memberRef:IsA("Player") then
-			syncPlayerState(memberRef, feedback, nil)
+			syncPlayerState(memberRef, feedback, nil, extraFields)
+		end
+	end
+end
+
+local function syncLobbyBrowsers(excludeUserIds: { [number]: boolean }?): ()
+	for _, p in ipairs(Players:GetPlayers()) do
+		if (excludeUserIds == nil or not excludeUserIds[p.UserId]) and PartyService:GetPartyForPlayer(p) == nil then
+			syncPlayerState(p, nil, nil, nil)
 		end
 	end
 end
@@ -210,7 +387,7 @@ local function onPlayerAdded(player: Player): ()
 			Action = "LoadProfile",
 			Ok = false,
 			Error = loadErr or "ProfileLoadFailed",
-		}, nil)
+		}, nil, nil)
 		return
 	end
 
@@ -223,12 +400,13 @@ local function onPlayerAdded(player: Player): ()
 		})
 	end
 
+	local initialCatalog = MetaShopService:GetCatalog(player, nil)
 	syncPlayerState(player, {
 		Channel = "System",
 		Action = "Joined",
 		Ok = true,
 		Error = nil,
-	}, nil)
+	}, initialCatalog, nil)
 end
 
 local function onPlayerRemoving(player: Player): ()
@@ -238,8 +416,9 @@ local function onPlayerRemoving(player: Player): ()
 		else {}
 
 	if party ~= nil then
-		PartyService:LeaveCurrentParty(player, true)
-		syncPartyPlayers(formerMembers, nil)
+		PartyService:LeaveParty(party.PartyId, player, true)
+		syncPartyPlayers(formerMembers, nil, nil)
+		syncLobbyBrowsers(nil)
 	end
 
 	if DataService:HasLoadedProfile(player) then
@@ -320,7 +499,7 @@ lobbyRemotes.LoadoutAction.OnServerEvent:Connect(function(player: Player, rawAct
 	local party = PartyService:GetPartyForPlayer(player)
 	if ok and party ~= nil then
 		PartyService:SyncMemberLoadout(party.PartyId, player)
-		syncPartyPlayers(PartyService:GetMemberPlayers(party.PartyId), nil)
+		syncPartyPlayers(PartyService:GetMemberPlayers(party.PartyId), nil, nil)
 	end
 
 	syncPlayerState(player, {
@@ -328,7 +507,7 @@ lobbyRemotes.LoadoutAction.OnServerEvent:Connect(function(player: Player, rawAct
 		Action = rawAction,
 		Ok = ok,
 		Error = err,
-	}, nil)
+	}, nil, nil)
 end)
 
 -- 4. Wire MetaShopAction RemoteEvent.
@@ -369,7 +548,7 @@ lobbyRemotes.MetaShopAction.OnServerEvent:Connect(function(player: Player, rawAc
 		Action = rawAction,
 		Ok = ok,
 		Error = err,
-	}, catalog)
+	}, catalog, nil)
 end)
 
 -- 5. Wire LobbyAction RemoteEvent (Party CRUD, Ready, Config, LaunchParty).
@@ -381,6 +560,9 @@ lobbyRemotes.LobbyAction.OnServerEvent:Connect(function(player: Player, rawActio
 	local ok = false
 	local err: string? = nil
 	local affectedMembers: { ProfileTypes.PlayerRef } = {}
+	local catalogToSend: { MetaShopService.MetaShopCatalogEntry }? = nil
+	local extraFields: { [string]: unknown }? = nil
+	local openPartiesChanged = false
 
 	if rawAction == "CreateParty" then
 		local patch = parseLobbyConfigPatch(rawPayload)
@@ -389,6 +571,7 @@ lobbyRemotes.LobbyAction.OnServerEvent:Connect(function(player: Player, rawActio
 		err = createErr
 		if party ~= nil then
 			affectedMembers = PartyService:GetMemberPlayers(party.PartyId)
+			openPartiesChanged = true
 		end
 	elseif rawAction == "JoinParty" then
 		local partyId = extractStringArg(rawPayload, "PartyId")
@@ -398,6 +581,7 @@ lobbyRemotes.LobbyAction.OnServerEvent:Connect(function(player: Player, rawActio
 			err = joinErr
 			if joinOk then
 				affectedMembers = PartyService:GetMemberPlayers(partyId)
+				openPartiesChanged = true
 			end
 		else
 			err = "InvalidPartyId"
@@ -407,6 +591,9 @@ lobbyRemotes.LobbyAction.OnServerEvent:Connect(function(player: Player, rawActio
 		if party ~= nil then
 			affectedMembers = PartyService:GetMemberPlayers(party.PartyId)
 			ok, err = PartyService:LeaveParty(party.PartyId, player)
+			if ok then
+				openPartiesChanged = true
+			end
 		else
 			err = "NotInParty"
 		end
@@ -415,6 +602,9 @@ lobbyRemotes.LobbyAction.OnServerEvent:Connect(function(player: Player, rawActio
 		if party ~= nil then
 			affectedMembers = PartyService:GetMemberPlayers(party.PartyId)
 			ok, err = PartyService:DisbandParty(party.PartyId, player)
+			if ok then
+				openPartiesChanged = true
+			end
 		else
 			err = "NotInParty"
 		end
@@ -429,6 +619,7 @@ lobbyRemotes.LobbyAction.OnServerEvent:Connect(function(player: Player, rawActio
 			ok, err = PartyService:UpdateConfig(party.PartyId, player, patch)
 			if ok then
 				affectedMembers = PartyService:GetMemberPlayers(party.PartyId)
+				openPartiesChanged = true
 			end
 		end
 	elseif rawAction == "SetReady" then
@@ -468,12 +659,34 @@ lobbyRemotes.LobbyAction.OnServerEvent:Connect(function(player: Player, rawActio
 				end
 			end
 			affectedMembers = PartyService:GetMemberPlayers(party.PartyId)
-			local launchOk, _launchResult, launchErr = TeleportHandoffController:LaunchParty(party.PartyId, seedOverride)
+			local launchOk, launchResult, launchErr = TeleportHandoffController:LaunchParty(party.PartyId, seedOverride)
 			ok = launchOk
 			err = launchErr
+			if launchOk then
+				openPartiesChanged = true
+				-- In Studio mock mode TeleportAdapter does not actually leave the place;
+				-- reload released profiles cleanly so Studio testers can continue interacting with the Lobby UI.
+				if RunService:IsStudio() and TeleportAdapter:IsMockMode() then
+					for _, memberRef in ipairs(affectedMembers) do
+						if typeof(memberRef) == "Instance" and memberRef:IsA("Player") then
+							DataService:LoadProfile(memberRef)
+						end
+					end
+					local launchExtra: { [string]: unknown } = {
+						StudioLaunch = {
+							Simulated = true,
+							TicketId = launchResult.TicketId,
+							PlaceId = PlaceIds.GamePlaceId,
+							ActId = if launchResult.Manifest ~= nil then launchResult.Manifest.LobbyConfig.ActId else nil,
+						},
+					}
+					extraFields = launchExtra
+				end
+			end
 		end
 	elseif rawAction == "RequestSync" then
 		ok = true
+		catalogToSend = MetaShopService:GetCatalog(player, nil)
 	else
 		err = "UnknownLobbyAction"
 	end
@@ -485,8 +698,18 @@ lobbyRemotes.LobbyAction.OnServerEvent:Connect(function(player: Player, rawActio
 		Error = err,
 	}
 
+	local excludeBrowsers: { [number]: boolean } = {
+		[player.UserId] = true,
+	}
 	if #affectedMembers > 0 then
-		syncPartyPlayers(affectedMembers, nil)
+		for _, m in ipairs(affectedMembers) do
+			excludeBrowsers[m.UserId] = true
+		end
+		syncPartyPlayers(affectedMembers, nil, extraFields)
 	end
-	syncPlayerState(player, feedback, nil)
+	syncPlayerState(player, feedback, catalogToSend, extraFields)
+
+	if openPartiesChanged then
+		syncLobbyBrowsers(excludeBrowsers)
+	end
 end)

@@ -13,6 +13,8 @@ local HITBOX: CombatTypes.HitboxSpec = {
 	IncludeAllies = false,
 }
 
+local TARGET_SNAP_RANGE = 32
+
 local Aether_VoidNova: ContentTypes.ScrollDef = {
 	Id = "Aether_VoidNova",
 	PackId = ContentIds.Packs.Base,
@@ -28,6 +30,16 @@ local Aether_VoidNova: ContentTypes.ScrollDef = {
 		VfxKey = "Scroll_Aether_VoidNova",
 		SfxKey = "Scroll_Aether_Nova_Blast",
 	},
+	VfxCue = {
+		CueType = "Burst",
+		Radius = 14,
+		Element = "Aether",
+		Ring = true,
+		RingRadius = 14.5,
+		RingElement = "Fire",
+		Duration = 0.42,
+		Anchor = "ResolvedTarget",
+	},
 	ManaCost = 40,
 	Cooldown = 8.0,
 	BasePower = 48,
@@ -35,10 +47,54 @@ local Aether_VoidNova: ContentTypes.ScrollDef = {
 
 	OnCast = function(ctx: CombatTypes.ScrollCastContext, api: CombatTypes.CombatAPI): ()
 		local caster = ctx.Caster
-		local origin = if ctx.TargetPosition ~= nil then CFrame.new(ctx.TargetPosition) else caster.CFrame
+		local abilityCtx = ctx.Ctx
+		if abilityCtx == nil then
+			local createCtxFn = api.CreateContext
+			if createCtxFn ~= nil then
+				abilityCtx = createCtxFn(api, caster, {
+					SourceId = ctx.ScrollId,
+					ActionKind = "Scroll",
+					Element = "Aether",
+					PowerMult = ctx.PowerMult,
+					TargetPosition = ctx.TargetPosition,
+					Presentation = ctx.Presentation,
+					Tags = { ScrollCast = true, VoidNova = true },
+				})
+			end
+		end
+
+		local resolvedPos: Vector3
+		if abilityCtx ~= nil then
+			local snappedPos = abilityCtx:ResolveForwardTargetPosition(TARGET_SNAP_RANGE, {
+				CorridorHalfWidth = 8.0,
+				ConeAngleDeg = 60,
+				FallbackPosition = ctx.TargetPosition,
+			})
+			resolvedPos = snappedPos
+		else
+			resolvedPos = ctx.TargetPosition or caster.CFrame.Position
+		end
+		ctx.TargetPosition = resolvedPos
+
+		local origin = CFrame.new(resolvedPos)
 		local attackPower = caster.Stats:Get("AttackPower")
 		local damageAmount = (48 + attackPower * 0.75) * ctx.PowerMult
 		local targets = api:QueryHitbox(caster, HITBOX, origin)
+
+		if abilityCtx ~= nil then
+			abilityCtx:EmitCue("Burst", {
+				Position = resolvedPos,
+				Radius = HITBOX.Radius or 14,
+				Element = "Aether",
+				Ring = true,
+				RingRadius = (HITBOX.Radius or 14) + 0.5,
+				RingElement = "Fire",
+				Duration = 0.42,
+				ScrollId = ctx.ScrollId,
+				VfxKey = ctx.Presentation.VfxKey,
+			})
+			ctx.Tags["VfxCueEmitted"] = true
+		end
 
 		for _, target in ipairs(targets) do
 			if target ~= caster and target.CombatState ~= "Dead" and target.HP > 0 then

@@ -21,6 +21,7 @@ local EntityManager = require(ServerScriptService.Shared.EntityManager)
 local PresentationBus = require(ServerScriptService.Shared.PresentationBus)
 
 local HitboxService = require(script.Parent.Parent.Combat.HitboxService)
+local StatusEffectService = require(script.Parent.Parent.Combat.StatusEffectService)
 
 type VendorHitbox = ShapecastHitbox.Hitbox
 type VendorSegment = ShapecastHitbox.Segment
@@ -61,12 +62,17 @@ type ActiveProjectile = {
 
 local PROJECTILES_FOLDER_NAME = "CombatProjectiles"
 local VFX_FOLDER_NAME = "CombatVfx"
+local ACTIVE_ARENA_NAME = "ActiveArena"
+local ACTIVE_ENCOUNTER_NAME = "ActiveEncounter"
 local HITBOX_RESOLUTION = 240
 local DEFAULT_TARGET_HIT_RADIUS = 1.5
 local MELEE_RANGE_TOLERANCE_STUDS = 5.0
+local PROJECTILE_LAUNCH_Y_OFFSET = 0.65 -- torso/chest launch clearance above HumanoidRootPart center (studs)
+local FLOOR_NORMAL_Y_THRESHOLD = 0.55 -- upward walkable floor/top surface normal threshold
 
--- Tunable 2.5D character-facing ranged forgiveness constants.
-local MIN_CORRIDOR_HALF_WIDTH = 6.0 -- 2.5D Z-depth / lateral forgiveness (studs)
+-- Tunable full-360° XZ character-facing ranged targeting constants.
+local MIN_CORRIDOR_HALF_WIDTH = 6.0 -- lateral corridor forgiveness in arbitrary 360° XZ space (studs)
+local SOFT_AIM_CONE_DEGREES = 28 -- forward soft-aim half-angle cone in XZ (degrees)
 local MIN_PROJECTILE_SWEEP_RADIUS = 2.25 -- minimum Spherecast radius for ranged projectiles (studs)
 
 local _entityModelsById: { [string]: Model } = {}
@@ -267,6 +273,110 @@ local function appendFilterExclude(params: RaycastParams, instanceToExclude: Ins
 	end
 end
 
+local function appendUniqueExclude(list: { Instance }, seen: { [Instance]: boolean }, inst: Instance?): ()
+	if inst ~= nil and inst.Parent ~= nil and not seen[inst] then
+		seen[inst] = true
+		table.insert(list, inst)
+	end
+end
+
+-- Excludes non-blocking walkable floor surfaces (and raised ledge/platform geometry when auto-targeting
+-- a hostile in the forward corridor/cone) so wide entity-forgiveness Spherecasts never detonate on
+-- ArenaFloor or clip ledge lips short of ground or elevated enemies. Perimeter ClipWalls still block.
+local function buildProjectileRaycastParams(
+	source: CombatTypes.Entity,
+	includeAllies: boolean,
+	carrier: Instance?,
+	hasLockedTarget: boolean
+): RaycastParams
+	local exclude = collectExcludeList(source, includeAllies, carrier)
+	local seen: { [Instance]: boolean } = {}
+	for _, inst in ipairs(exclude) do
+		seen[inst] = true
+	end
+
+	appendUniqueExclude(exclude, seen, Workspace:FindFirstChild("Baseplate"))
+
+	local activeArena = Workspace:FindFirstChild(ACTIVE_ARENA_NAME)
+	if activeArena ~= nil then
+		appendUniqueExclude(exclude, seen, activeArena:FindFirstChild("Backdrop"))
+		appendUniqueExclude(exclude, seen, activeArena:FindFirstChild("Markers"))
+
+		local geometry = activeArena:FindFirstChild("Geometry")
+		if geometry ~= nil then
+			if hasLockedTarget then
+				-- Keep perimeter ClipWalls collidable while allowing auto-pitched shots to clear floor & ledge lips.
+				appendUniqueExclude(exclude, seen, geometry)
+			else
+				for _, child in ipairs(geometry:GetChildren()) do
+					local lowerName = string.lower(child.Name)
+					if
+						string.find(lowerName, "floor", 1, true) ~= nil
+						or string.find(lowerName, "ground", 1, true) ~= nil
+						or string.find(lowerName, "trail", 1, true) ~= nil
+						or string.find(lowerName, "curb", 1, true) ~= nil
+					then
+						appendUniqueExclude(exclude, seen, child)
+					end
+				end
+			end
+		end
+	end
+
+	if hasLockedTarget then
+		local activeEncounter = Workspace:FindFirstChild(ACTIVE_ENCOUNTER_NAME)
+		if activeEncounter ~= nil then
+			for _, child in ipairs(activeEncounter:GetChildren()) do
+				-- Exclude non-Model fallback platform Parts (e.g., TrainingPlatform_Elevated) without excluding enemy Models.
+				if child:IsA("BasePart") then
+					appendUniqueExclude(exclude, seen, child)
+				end
+			end
+		end
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = false
+	params.FilterDescendantsInstances = exclude
+	return params
+end
+
+local function isNonBlockingFloorOrLedgeHit(
+	hitPart: BasePart,
+	hitNormal: Vector3,
+	hasLockedTarget: boolean
+): boolean
+	-- Never prematurely detonate on upward-facing walkable floors/slopes/ledge tops grazed by wide Spherecasts.
+	if hitNormal.Y >= FLOOR_NORMAL_Y_THRESHOLD then
+		return true
+	end
+
+	local lowerName = string.lower(hitPart.Name)
+	if lowerName == "arenafloor" or lowerName == "baseplate" then
+		return true
+	end
+
+	if hasLockedTarget then
+		if
+			string.find(lowerName, "ledge", 1, true) ~= nil
+			or string.find(lowerName, "platform", 1, true) ~= nil
+			or string.find(lowerName, "step", 1, true) ~= nil
+		then
+			return true
+		end
+		local activeArena = Workspace:FindFirstChild(ACTIVE_ARENA_NAME)
+		if activeArena ~= nil then
+			local geometry = activeArena:FindFirstChild("Geometry")
+			if geometry ~= nil and hitPart:IsDescendantOf(geometry) then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
 local function getTargetCenterAndHitRadius(entity: CombatTypes.Entity): (Vector3, number)
 	local model = _entityModelsById[entity.Id]
 	if model == nil and entity.Player ~= nil then
@@ -278,7 +388,9 @@ local function getTargetCenterAndHitRadius(entity: CombatTypes.Entity): (Vector3
 		if primary ~= nil and primary:IsA("BasePart") then
 			local size = primary.Size
 			local radius = math.clamp(math.max(size.X, size.Z) * 0.5 + 0.35, 1.0, 6.0)
-			return primary.Position, radius
+			-- Aim at upper-torso height so projectiles stay well clear of floor contact and ledge lips.
+			local torsoLiftY = math.min(0.65, size.Y * 0.18)
+			return primary.Position + Vector3.new(0, torsoLiftY, 0), radius
 		end
 	end
 
@@ -293,8 +405,8 @@ local function flattenXZ(vec: Vector3): Vector3
 	return Vector3.new(0, 0, -1)
 end
 
--- Originate ranged scans and projectile casts directly from HumanoidRootPart.Position
--- along the flattened XZ HumanoidRootPart.CFrame.LookVector (falling back to origin / source.CFrame).
+-- Originate ranged scans and projectile casts directly from HumanoidRootPart (with safe torso/chest Y
+-- clearance above floor contact) along the flattened XZ HumanoidRootPart.CFrame.LookVector.
 local function getRangedOriginAndFacing(source: CombatTypes.Entity, origin: CFrame?): (Vector3, Vector3)
 	local entityModel = _entityModelsById[source.Id]
 	if entityModel == nil and source.Player ~= nil then
@@ -304,10 +416,11 @@ local function getRangedOriginAndFacing(source: CombatTypes.Entity, origin: CFra
 	if entityModel ~= nil and entityModel.Parent ~= nil then
 		local hrp = entityModel:FindFirstChild("HumanoidRootPart")
 		if hrp ~= nil and hrp:IsA("BasePart") then
-			return hrp.Position, flattenXZ(hrp.CFrame.LookVector)
+			return hrp.Position + Vector3.new(0, PROJECTILE_LAUNCH_Y_OFFSET, 0), flattenXZ(hrp.CFrame.LookVector)
 		end
 		if entityModel.PrimaryPart ~= nil then
-			return entityModel.PrimaryPart.Position, flattenXZ(entityModel.PrimaryPart.CFrame.LookVector)
+			return entityModel.PrimaryPart.Position + Vector3.new(0, PROJECTILE_LAUNCH_Y_OFFSET, 0),
+				flattenXZ(entityModel.PrimaryPart.CFrame.LookVector)
 		end
 	end
 
@@ -348,7 +461,10 @@ local function unregisterPendingWindup(entityId: string, record: PendingWindup):
 end
 
 local function isMeleeCancelledByState(source: CombatTypes.Entity): boolean
-	return source.CombatState == "Dead" or source.HP <= 0 or source.CombatState == "Staggered"
+	return source.CombatState == "Dead"
+		or source.HP <= 0
+		or source.CombatState == "Staggered"
+		or StatusEffectService:IsControlLocked(source)
 end
 
 local function finishMeleeSwingOnce(swing: ActiveMeleeSwing, cancelled: boolean): ()
@@ -372,6 +488,7 @@ end
 
 local LiveHitboxAdapter = {}
 LiveHitboxAdapter.MIN_CORRIDOR_HALF_WIDTH = MIN_CORRIDOR_HALF_WIDTH
+LiveHitboxAdapter.SOFT_AIM_CONE_DEGREES = SOFT_AIM_CONE_DEGREES
 LiveHitboxAdapter.MIN_PROJECTILE_SWEEP_RADIUS = MIN_PROJECTILE_SWEEP_RADIUS
 
 function LiveHitboxAdapter:Init(): ()
@@ -453,59 +570,74 @@ function LiveHitboxAdapter.CancelEntityHitboxes(_self: HitboxService.LiveAdapter
 end
 
 -- HITBOX_SPEC.md Section 4.1:
--- 2.5D character-facing XZ corridor (originating from HumanoidRootPart, Y-ignored, 6-stud lateral forgiveness)
--- -> exact 3D elevation-locked launchDir with ZERO velocity prediction (never mouse position).
+-- Full 360° XZ character-facing directional targeting (originating from HumanoidRootPart, Y-ignored,
+-- corridor half-width OR 28° half-angle soft-aim cone) -> exact 3D elevation-locked launchDir with ZERO velocity prediction.
 function LiveHitboxAdapter:ResolveRangedLaunch(
 	source: CombatTypes.Entity,
 	spec: CombatTypes.HitboxSpec,
 	origin: CFrame?,
 	_targetPosition: Vector3?
 ): (Vector3, Vector3, string?)
-	-- 1. Extract HumanoidRootPart origin & flattened XZ character facing vector (never mouse aim).
+	-- 1. Extract HumanoidRootPart origin & flattened 360° XZ character facing vector (never mouse aim).
 	local spawnPos, aimXZ = getRangedOriginAndFacing(source, origin)
+	local perpXZ = Vector3.new(-aimXZ.Z, 0, aimXZ.X) -- unit perpendicular axis in arbitrary XZ space
 	local range = math.max(1, spec.Range or 30.0)
 
-	-- 2. Vertical-column horizontal corridor scan (ignores Y completely, zero velocity prediction).
-	local baseCorridorHalfWidth = math.max(spec.Radius or 2.5, MIN_CORRIDOR_HALF_WIDTH)
-	local hasConeAngle = spec.AngleDegrees ~= nil and spec.AngleDegrees > 0
-	local tanHalfCone = if hasConeAngle
-		then math.tan(math.rad(math.clamp(spec.AngleDegrees :: number, 1, 170) * 0.5))
-		else 0
+	-- 2. Full 360° XZ directional scan (ignores Y completely, zero velocity prediction).
+	local corridorHalfWidth = math.max(spec.Radius or 2.5, MIN_CORRIDOR_HALF_WIDTH)
+	local softConeHalfDeg = SOFT_AIM_CONE_DEGREES
+	if spec.AngleDegrees ~= nil and spec.AngleDegrees > 0 then
+		softConeHalfDeg = math.max(softConeHalfDeg, math.clamp(spec.AngleDegrees * 0.5, 1, 85))
+	end
+	local softConeHalfRad = math.rad(softConeHalfDeg)
+	local tanHalfCone = math.tan(softConeHalfRad)
 	local includeAllies = spec.IncludeAllies == true
 
 	local bestTargetPos: Vector3? = nil
 	local bestTargetId: string? = nil
-	local bestForward = math.huge
+	local bestScore = math.huge
 	local bestLateral = math.huge
+	local bestForward = math.huge
 
 	for _, candidate in ipairs(EntityManager:GetAllEntities()) do
 		if candidate.Id ~= source.Id and isLiving(candidate) then
 			if includeAllies or candidate.Team ~= source.Team then
 				local targetPos, targetHitRadius = getTargetCenterAndHitRadius(candidate)
-				local toTargetXZ = Vector3.new(targetPos.X - spawnPos.X, 0, targetPos.Z - spawnPos.Z)
-				local forwardDist = toTargetXZ:Dot(aimXZ)
+				local deltaXZ = Vector3.new(targetPos.X - spawnPos.X, 0, targetPos.Z - spawnPos.Z)
+				local forwardDist = deltaXZ:Dot(aimXZ)
+				local distXZ = deltaXZ.Magnitude
 
-				if forwardDist > 0 and forwardDist <= range then
-					local lateralDist = (toTargetXZ - aimXZ * forwardDist).Magnitude
-					local corridorHalfWidth = if hasConeAngle
-						then math.max(baseCorridorHalfWidth, forwardDist * tanHalfCone)
-						else baseCorridorHalfWidth
+				if forwardDist > 0 and forwardDist <= range and distXZ <= range + targetHitRadius then
+					local lateralOffset = math.abs(deltaXZ:Dot(perpXZ))
+					local inCorridor = lateralOffset <= (corridorHalfWidth + targetHitRadius)
+					local inSoftCone = lateralOffset <= (forwardDist * tanHalfCone + targetHitRadius)
 
-					if lateralDist <= corridorHalfWidth + targetHitRadius then
+					if inCorridor or inSoftCone then
+						local angleRad = math.atan2(lateralOffset, forwardDist)
+						local normAngle = angleRad / math.max(1e-4, softConeHalfRad)
+						local normForward = forwardDist / range
+						-- Prioritize tightest angular alignment combined with nearest forward distance.
+						local score = normAngle * 1.6 + normForward
+
 						local isBetter = false
-						if forwardDist < bestForward - 1e-4 then
+						if score < bestScore - 1e-4 then
 							isBetter = true
-						elseif math.abs(forwardDist - bestForward) <= 1e-4 then
-							if lateralDist < bestLateral - 1e-4 then
+						elseif math.abs(score - bestScore) <= 1e-4 then
+							if lateralOffset < bestLateral - 1e-4 then
 								isBetter = true
-							elseif math.abs(lateralDist - bestLateral) <= 1e-4 and (bestTargetId == nil or candidate.Id < bestTargetId) then
-								isBetter = true
+							elseif math.abs(lateralOffset - bestLateral) <= 1e-4 then
+								if forwardDist < bestForward - 1e-4 then
+									isBetter = true
+								elseif math.abs(forwardDist - bestForward) <= 1e-4 and (bestTargetId == nil or candidate.Id < bestTargetId) then
+									isBetter = true
+								end
 							end
 						end
 
 						if isBetter then
+							bestScore = score
+							bestLateral = lateralOffset
 							bestForward = forwardDist
-							bestLateral = lateralDist
 							bestTargetPos = targetPos
 							bestTargetId = candidate.Id
 						end
@@ -515,7 +647,7 @@ function LiveHitboxAdapter:ResolveRangedLaunch(
 		end
 	end
 
-	-- 3. Lock straight 3D launchDir to target's instantaneous center (or flat aimXZ if corridor is empty).
+	-- 3. Lock straight 3D launchDir to target's instantaneous center (zero velocity prediction; flat aimXZ if none).
 	local launchDir: Vector3
 	if bestTargetPos ~= nil then
 		local toTarget3D = bestTargetPos - spawnPos
@@ -847,7 +979,8 @@ function LiveHitboxAdapter.LaunchProjectile(
 		primary.CFrame = startCFrame
 		carrier.Parent = getOrCreateProjectilesFolder()
 
-		local projParams = buildRaycastParams(source, includeAllies, carrier)
+		local hasLockedTarget = lockedTargetId ~= nil
+		local projParams = buildProjectileRaycastParams(source, includeAllies, carrier, hasLockedTarget)
 		local overlapParams = buildOverlapParams(source, includeAllies, carrier)
 
 		local hitbox = ShapecastHitbox.new(carrier, projParams)
@@ -1010,8 +1143,8 @@ function LiveHitboxAdapter.LaunchProjectile(
 
 				if target ~= nil then
 					handleEntityHit(target, targetModel, raycastResult.Position, raycastResult.Normal)
-				elseif hitPart.CanCollide then
-					-- Environment / solid wall hit despawns projectile cleanly.
+				elseif hitPart.CanCollide and not isNonBlockingFloorOrLedgeHit(hitPart, raycastResult.Normal, hasLockedTarget) then
+					-- Solid wall / blocking obstacle hit despawns projectile cleanly.
 					impacted = true
 					activeProj.Finished = true
 					PresentationBus:Emit("ProjectileImpact", {
@@ -1026,7 +1159,7 @@ function LiveHitboxAdapter.LaunchProjectile(
 					})
 					hitbox:HitStop()
 				else
-					-- Ignore non-collidable non-entity helper parts (markers, triggers) and keep flying.
+					-- Ignore non-collidable helpers and non-blocking floor/ledge grazes and keep flying.
 					appendFilterExclude(projParams, hitPart)
 				end
 			end)

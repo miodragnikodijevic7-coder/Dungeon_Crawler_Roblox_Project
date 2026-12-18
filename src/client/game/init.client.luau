@@ -2,10 +2,13 @@
 
 -- Game client bootstrap.
 -- Initializes ContentRegistry, starts Presentation mediums (AnimationRouter, VfxRouter, SfxRouter,
--- CameraController, AtmosphereRouter, CombatHud), wires InputController, and binds Studio debug keys:
---   - F6 (Studio only): Step through rooms / complete current node / descend into next Act before Pass 2B Map UI.
---   - F7 (Studio only): Toggle 2.5D angled camera <-> default Roblox orbit camera.
+-- CameraController, ShadowController, AtmosphereRouter, CombatHud) and Run Loop UI mediums (MapUi,
+-- EncounterUi, CampfireUi, ExtractionUi), wires InputController (modal-guarded), and binds runtime & Studio keys:
+--   - M: Toggle Act Map DAG (clickable in MapSelect, read-only peek during combat).
+--   - F6 (Studio only): Step through rooms / complete current node / descend into next Act.
+--   - F7 (Studio only): Toggle Steep Isometric 2.5D camera <-> default Roblox orbit free-cam.
 --   - F8: Toggle DebugPresentation output logging (OFF by default).
+--   - F9 (Studio only, bound inside CameraController): Swap SteepIso25D <-> Side25D camera presets live.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -19,8 +22,13 @@ local InputController = require(script.InputController)
 local AnimationRouter = require(script.Presentation.AnimationRouter)
 local AtmosphereRouter = require(script.Presentation.AtmosphereRouter)
 local CameraController = require(script.Presentation.CameraController)
+local CampfireUi = require(script.Presentation.CampfireUi)
 local CombatHud = require(script.Presentation.CombatHud)
+local EncounterUi = require(script.Presentation.EncounterUi)
+local ExtractionUi = require(script.Presentation.ExtractionUi)
+local MapUi = require(script.Presentation.MapUi)
 local SfxRouter = require(script.Presentation.SfxRouter)
+local ShadowController = require(script.Presentation.ShadowController)
 local VfxRouter = require(script.Presentation.VfxRouter)
 
 ContentRegistry:Init()
@@ -30,16 +38,37 @@ VfxRouter:Start()
 SfxRouter:Start()
 AtmosphereRouter:Start()
 CameraController:Start()
+ShadowController:Start()
 CombatHud:Start()
+
+-- Start Run Loop UI mediums (Pass 2B) before requesting initial RunStateSync.
+EncounterUi:Start()
+CampfireUi:Start()
+ExtractionUi:Start()
+MapUi:Start()
+
 InputController:Start()
 
 local gameRemotes = Remotes.GetGameRemotes()
 
--- Studio & runtime debug keybinds (DebugPresentation OFF by default for clean Output).
+-- Runtime & Studio keybinds (DebugPresentation OFF by default for clean Output).
 UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessedEvent: boolean)
+	if UserInputService:GetFocusedTextBox() ~= nil then
+		return
+	end
+
+	-- Allow M to close MapUi even if Roblox marked modal UI input as processed.
+	if input.KeyCode == Enum.KeyCode.M then
+		if MapUi:IsOpen() or not gameProcessedEvent then
+			MapUi:Toggle()
+		end
+		return
+	end
+
 	if gameProcessedEvent then
 		return
 	end
+
 	if input.KeyCode == Enum.KeyCode.F8 then
 		local nowEnabled = DebugPresentation:Toggle()
 		print(string.format("[GameClient] DebugPresentation %s", if nowEnabled then "ENABLED" else "DISABLED"))
@@ -48,7 +77,7 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessedEv
 		print(
 			string.format(
 				"[GameClient] Camera mode: %s",
-				if orbitEnabled then "STUDIO ORBIT (Custom)" else "2.5D SIDE-FOLLOW"
+				if orbitEnabled then "STUDIO ORBIT (Custom)" else CameraController:GetActivePreset()
 			)
 		)
 	elseif input.KeyCode == Enum.KeyCode.F6 and RunService:IsStudio() then

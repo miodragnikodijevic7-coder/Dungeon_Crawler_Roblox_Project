@@ -18,7 +18,10 @@ local ServerScriptService = game:GetService("ServerScriptService")
 local CombatTypes = require(ReplicatedStorage.Shared.Types.CombatTypes)
 local PresentationBus = require(ServerScriptService.Shared.PresentationBus)
 
+local CombatScheduler = require(script.Parent.CombatScheduler)
 local DefenseService = require(script.Parent.DefenseService)
+local MotionService = require(script.Parent.MotionService)
+local StatusEffectService = require(script.Parent.StatusEffectService)
 
 local function createEmptyResult(wasParried: boolean, wasDodged: boolean): CombatTypes.DamageResult
 	return {
@@ -197,6 +200,10 @@ function DamagePipeline:ApplyDamage(
 	if targetKilled then
 		target.HP = 0
 		target.CombatState = "Dead"
+		StatusEffectService:ClearEntity(target.Id)
+		CombatScheduler:CancelEntity(target.Id)
+		MotionService:ClearEntity(target.Id)
+
 		local killEvent: CombatTypes.KillEvent = {
 			Killer = source,
 			Victim = target,
@@ -237,5 +244,11 @@ function DamagePipeline:ApplyDamage(
 
 	return result
 end
+
+StatusEffectService:SetDefaultDamageHandler(
+	function(packet: CombatTypes.DamagePacket, now: number?): CombatTypes.DamageResult
+		return DamagePipeline:ApplyDamage(packet, now)
+	end
+)
 
 return DamagePipeline

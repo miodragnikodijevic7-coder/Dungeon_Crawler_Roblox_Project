@@ -55,30 +55,36 @@ Every 3D Weapon model (`Assets/Weapons/<WeaponId>`) and Monster rig (`Assets/Mon
 
 ## 4. Ranged Weapon & Scroll Contract (Y-Ignored Auto-Pitch, Zero Prediction)
 
-### 4.1 Aiming Rule (2.5D Character-Facing XZ Corridor -> Exact 3D Elevation Lock)
-Players aim strictly by **character facing** in the horizontal plane (XZ)—never by mouse or camera raycasting. Elevation differences (slopes, ledges, tall/flying enemies) and 2.5D Z-depth/lateral offsets are resolved automatically at the moment of firing—**with ZERO velocity prediction or movement leading**:
+### 4.1 Aiming Rule (Full 360° XZ Character-Facing Targeting -> Exact 3D Elevation Lock)
+Players aim strictly by **character facing** in the horizontal plane (XZ)—never by mouse or camera raycasting. Attack/scroll/dash start snaps the player's `HumanoidRootPart` XZ yaw toward their flattened XZ `MoveDirection` (when moving, else current XZ `LookVector`). Elevation differences (slopes, ledges, tall/flying enemies) and 360° XZ lateral offsets are resolved automatically at the moment of firing—**with ZERO velocity prediction or movement leading**:
 
-1. **Extract Origin & Horizontal Facing Vector (`spawnPos`, `aimXZ`):**
+1. **Extract Origin, Facing & Perpendicular Axes (`spawnPos`, `aimXZ`, `perpXZ`):**
    - Originate directly from the attacker's `HumanoidRootPart.Position` (falling back to `origin.Position` / `source.CFrame.Position` if no HRP exists).
    - Flatten the attacker's `HumanoidRootPart.CFrame.LookVector` onto XZ: `flatLook = Vector3.new(look.X, 0, look.Z)`.
-   - `aimXZ = flatLook.Unit` (fallback `Vector3.new(0, 0, -1)` if degenerate). Mouse cursor world positions are never used.
-2. **Vertical-Column 2.5D Corridor Scan (Ignores Y, 6-Stud Lateral/Z Forgiveness):**
-   - Define horizontal corridor tolerance using `MIN_CORRIDOR_HALF_WIDTH = 6.0` (tunable constant in `LiveHitboxAdapter`): `corridorHalfWidth = math.max(spec.Radius or 2.5, MIN_CORRIDOR_HALF_WIDTH)` (or optional cone angle `spec.AngleDegrees` if wider).
+   - `aimXZ = flatLook.Unit` (fallback `Vector3.new(0, 0, -1)` if degenerate) and perpendicular axis `perpXZ = Vector3.new(-aimXZ.Z, 0, aimXZ.X)`. Mouse cursor world positions are never used.
+2. **Full 360° XZ Directional Corridor + Soft-Aim Cone Scan (Ignores Y):**
+   - Tunable top-level constants exposed by `LiveHitboxAdapter`:
+     - `MIN_CORRIDOR_HALF_WIDTH = 6.0` (lateral corridor forgiveness in arbitrary XZ space, studs)
+     - `SOFT_AIM_CONE_DEGREES = 28` (forward half-angle soft-aim cone in XZ, degrees)
+     - `MIN_PROJECTILE_SWEEP_RADIUS = 2.25` (minimum projectile `Spherecast` sweep radius, studs)
+   - Let `corridorHalfWidth = math.max(spec.Radius or 2.5, MIN_CORRIDOR_HALF_WIDTH)` and `softConeHalfDeg = math.max(SOFT_AIM_CONE_DEGREES, (spec.AngleDegrees or 0) * 0.5)`.
    - Iterate all living hostile entities (or allies if `IncludeAllies`) from `EntityManager:GetAllEntities()`:
-     - Let `targetPos = target.CFrame.Position` (center mass / torso; NO velocity added).
-     - Compute 2D horizontal vector: `toTargetXZ = Vector3.new(targetPos.X - spawnPos.X, 0, targetPos.Z - spawnPos.Z)`.
-     - Forward distance along aim line: `forwardDist = toTargetXZ:Dot(aimXZ)`.
-     - Reject if `forwardDist <= 0` (behind caster) or `forwardDist > spec.Range`.
-     - Lateral perpendicular offset from aim line: `lateralDist = (toTargetXZ - aimXZ * forwardDist).Magnitude`.
-     - **Corridor Check:** Accept if `lateralDist <= corridorHalfWidth + targetHitRadius` (regardless of `targetPos.Y - spawnPos.Y`!).
-   - **Target Selection:** Among accepted targets, pick the **nearest along the aim corridor** (lowest `forwardDist`; tie-break by lowest `lateralDist`).
+     - Let `targetPos = target.CFrame.Position` (instantaneous center mass / torso; NO velocity added).
+     - Compute 2D horizontal vector: `deltaXZ = Vector3.new(targetPos.X - spawnPos.X, 0, targetPos.Z - spawnPos.Z)`.
+     - Forward projection along aim axis: `forwardDist = deltaXZ:Dot(aimXZ)`.
+     - Perpendicular lateral offset in arbitrary 360° XZ space: `lateralOffset = math.abs(deltaXZ:Dot(perpXZ))` (works identically along X, Z, or diagonals).
+     - Reject if `forwardDist <= 0` (behind caster), `forwardDist > spec.Range`, or `deltaXZ.Magnitude > spec.Range + targetHitRadius`.
+     - **Dual Acceptance Check (Ignores Y completely):** Accept if EITHER:
+       - `lateralOffset <= corridorHalfWidth + targetHitRadius`, **OR**
+       - `lateralOffset <= forwardDist * math.tan(math.rad(softConeHalfDeg)) + targetHitRadius` (inside the forward `SOFT_AIM_CONE_DEGREES` half-angle cone).
+   - **Target Selection:** Among accepted targets, prioritize **tightest angular alignment combined with nearest forward distance** (`score = (atan2(lateralOffset, forwardDist) / rad(softConeHalfDeg)) * 1.6 + (forwardDist / spec.Range)`, tie-breaking by lowest `lateralOffset`, then lowest `forwardDist`).
 3. **Compute Locked 3D Launch Direction (`launchDir`) & Sweep Floor:**
    - **If a target was found:**
      ```luau
      launchDir = (selectedTargetCenter - spawnPos).Unit
      ```
      *(Pure straight line to where the enemy is standing at fire-time. Zero lead/prediction—if they move laterally while the projectile travels, it misses fairly.)*
-   - **If NO target was found in the corridor:**
+   - **If NO target was found in the corridor or soft-aim cone:**
      ```luau
      launchDir = aimXZ -- perfectly flat (Y = 0)
      ```

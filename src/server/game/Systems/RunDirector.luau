@@ -420,6 +420,13 @@ local function spawnSquadEntities(squad: { RunTypes.RolledSquadEntry }, actIndex
 		local shardReward = if monsterDef ~= nil then monsterDef.ShardReward else 10
 
 		local tags: { [string]: boolean } = {}
+		if monsterDef ~= nil and monsterDef.Tags ~= nil then
+			for _, tag in ipairs(monsterDef.Tags) do
+				if typeof(tag) == "string" and tag ~= "" then
+					tags[tag] = true
+				end
+			end
+		end
 		if entry.EliteElement ~= nil then
 			tags["ElementalElite"] = true
 			tags["EliteElement_" .. entry.EliteElement] = true
@@ -438,7 +445,7 @@ local function spawnSquadEntities(squad: { RunTypes.RolledSquadEntry }, actIndex
 		})
 
 		if monsterDef ~= nil and monsterDef.Bind ~= nil then
-			local bound = monsterDef.Bind(monster, api)
+			local bound: { CombatTypes.DisconnectHandle } = monsterDef.Bind(monster, api)
 			for _, handle in ipairs(bound) do
 				table.insert(_monsterHandles, handle)
 			end
@@ -876,7 +883,7 @@ function RunDirector:SubmitPuzzleStep(
 end
 
 local function resolveEntityArg(playerOrEntity: PlayerRef | CombatTypes.Entity): CombatTypes.Entity?
-	if typeof(playerOrEntity) == "Instance" then
+	if typeof(playerOrEntity) == "Instance" and playerOrEntity:IsA("Player") then
 		return _entitiesByUserId[playerOrEntity.UserId]
 	end
 	local raw = (playerOrEntity :: unknown) :: { [string]: unknown }

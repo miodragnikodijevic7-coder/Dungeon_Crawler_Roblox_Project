@@ -685,7 +685,7 @@ local function buildHudGui(playerGui: PlayerGui): ScreenGui
 	legendLabel.Position = UDim2.fromOffset(6, 4)
 	legendLabel.BackgroundTransparency = 1
 	legendLabel.Font = Enum.Font.GothamMedium
-	legendLabel.Text = "LMB: M1 Combo   |   RMB: M2 Skill\nQ: Dash   |   F: Parry   |   1/2: Scrolls\nF8: Toggle Debug Presentation Log"
+	legendLabel.Text = "LMB: M1 Combo   |   RMB: M2 Skill\nQ: Dash   |   F: Parry   |   1/2: Scrolls\nM: Act Map   |   E: Interact   |   F8: Log"
 	legendLabel.TextColor3 = Color3.fromRGB(186, 198, 216)
 	legendLabel.TextSize = 10
 	legendLabel.TextXAlignment = Enum.TextXAlignment.Left

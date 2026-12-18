@@ -24,6 +24,8 @@ local EntityManager = require(ServerScriptService.Shared.EntityManager)
 local PresentationBus = require(ServerScriptService.Shared.PresentationBus)
 
 local HitboxService = require(script.Parent.Parent.Combat.HitboxService)
+local MotionService = require(script.Parent.Parent.Combat.MotionService)
+local StatusEffectService = require(script.Parent.Parent.Combat.StatusEffectService)
 local WeaponComboEngine = require(script.Parent.Parent.Combat.WeaponComboEngine)
 local ScrollService = require(script.Parent.Parent.Systems.ScrollService)
 
@@ -64,8 +66,28 @@ type SwingState = {
 }
 
 type DashImpulseState = {
+	Velocity: Vector3?,
+	Constraint: LinearVelocity?,
+	EndsAt: number,
+}
+
+type MonsterImpulseState = {
 	Velocity: Vector3,
 	EndsAt: number,
+}
+
+type LiveLiftState = {
+	EntityId: string,
+	IsPlayer: boolean,
+	AlignPosition: AlignPosition?,
+	TargetY: number,
+	FloorY: number,
+	BottomOffset: number,
+}
+
+type IntendedFacingHint = {
+	Direction: Vector3,
+	ReceivedAt: number,
 }
 
 type PlayerRigBinding = {
@@ -84,6 +106,7 @@ type PlayerRigBinding = {
 	LastHudVitalsHash: string,
 	CharacterAddedConn: RBXScriptConnection?,
 	DiedConn: RBXScriptConnection?,
+	BusHandles: { CombatTypes.DisconnectHandle },
 }
 
 type MonsterVisualEntry = {
@@ -117,6 +140,23 @@ local SWING_COMMITMENT_SPEED_MULT = 0.45
 local PARRY_STANCE_SPEED_MULT = 0.35
 local DUMMY_RESPAWN_SECONDS = 2.5
 local MONSTER_DEATH_LINGER_SECONDS = 0.45
+local FACING_HINT_TTL_SECONDS = 0.45
+local YAW_ALIGNED_DOT_THRESHOLD = 0.995
+local DASH_CONSTRAINT_NAME = "DashLinearVelocity"
+local DASH_LINEAR_MAX_FORCE = 60000
+local LIFT_CONSTRAINT_NAME = "MotionLiftAlignPosition"
+local LIFT_ALIGN_MAX_FORCE = 120000
+local ACTIVE_ARENA_NAME = "ActiveArena"
+local ARENA_WALL_INSET_STUDS = 2.2
+local MONSTER_LIFT_SMOOTH_RATE = 14.0
+
+local FACING_SNAP_INTENTS: { [string]: boolean } = {
+	M1 = true,
+	M2 = true,
+	Scroll1 = true,
+	Scroll2 = true,
+	Dash = true,
+}
 
 local _initialized = false
 local _proceduralWeaponSwingEnabled = true
@@ -129,11 +169,16 @@ local _playerSpawnProvider: PlayerSpawnProvider? = nil
 local _encounterFolder: Folder? = nil
 local _runStateSyncRemote: RemoteEvent? = nil
 local _presentationHandle: CombatTypes.DisconnectHandle? = nil
+local _combatIntentConn: RBXScriptConnection? = nil
 
 local _playerBindingsByUserId: { [number]: PlayerRigBinding } = {}
 local _playerBindingsByEntityId: { [string]: PlayerRigBinding } = {}
+local _intendedFacingByEntityId: { [string]: IntendedFacingHint } = {}
+local _lastDashDirByEntityId: { [string]: Vector3 } = {}
 local _swingByEntityId: { [string]: SwingState } = {}
 local _dashImpulseByEntityId: { [string]: DashImpulseState } = {}
+local _monsterImpulseByEntityId: { [string]: MonsterImpulseState } = {}
+local _liveLiftByEntityId: { [string]: LiveLiftState } = {}
 local _hudDirtyByEntityId: { [string]: boolean } = {}
 local _monsterVisualsById: { [string]: MonsterVisualEntry } = {}
 local _dummySpecsByEntityId: { [string]: DummySpawnSpec } = {}
@@ -187,6 +232,115 @@ local function flattenXZ(vec: Vector3): Vector3
 		return flat.Unit
 	end
 	return Vector3.new(0, 0, -1)
+end
+
+local function tryFlattenXZ(vec: Vector3): Vector3?
+	local flat = Vector3.new(vec.X, 0, vec.Z)
+	if flat.Magnitude > 1e-4 then
+		return flat.Unit
+	end
+	return nil
+end
+
+-- Immediately orients a player's HumanoidRootPart XZ yaw (and entity.CFrame) toward their intended
+-- 360° facing direction on attack/scroll start. Skips redundant server hrp.CFrame writes when already
+-- aligned and preserves AssemblyLinearVelocity so moving players never rubber-band or lose momentum.
+local function snapPlayerFacingXZ(entityId: string, overrideDir: Vector3?): ()
+	local binding = _playerBindingsByEntityId[entityId]
+	local entity = EntityManager:GetEntity(entityId)
+	if binding == nil or entity == nil then
+		return
+	end
+	if entity.CombatState == "Dead" or entity.CombatState == "Staggered" or entity.HP <= 0 then
+		return
+	end
+
+	local hrp = binding.RootPart
+	if hrp == nil or hrp.Parent == nil then
+		return
+	end
+
+	local dirXZ: Vector3? = if overrideDir ~= nil then tryFlattenXZ(overrideDir) else nil
+	if dirXZ == nil then
+		local hint = _intendedFacingByEntityId[entityId]
+		if hint ~= nil and (os.clock() - hint.ReceivedAt) <= FACING_HINT_TTL_SECONDS then
+			dirXZ = hint.Direction
+		end
+	end
+	if dirXZ == nil then
+		return
+	end
+
+	local pos = hrp.Position
+	local snappedCF = CFrame.lookAt(pos, pos + dirXZ, Vector3.yAxis)
+	local currentLook = flattenXZ(hrp.CFrame.LookVector)
+	if currentLook:Dot(dirXZ) < YAW_ALIGNED_DOT_THRESHOLD then
+		local prevVel = hrp.AssemblyLinearVelocity
+		hrp.CFrame = snappedCF
+		hrp.AssemblyLinearVelocity = prevVel
+	end
+	entity.CFrame = snappedCF
+end
+
+local function clearDashMotion(entityId: string, hrpOverride: BasePart?): ()
+	local activeDash = _dashImpulseByEntityId[entityId]
+	if activeDash ~= nil then
+		if activeDash.Constraint ~= nil and activeDash.Constraint.Parent ~= nil then
+			activeDash.Constraint:Destroy()
+		end
+		_dashImpulseByEntityId[entityId] = nil
+	end
+
+	local hrp = hrpOverride
+	if hrp == nil then
+		local binding = _playerBindingsByEntityId[entityId]
+		if binding ~= nil then
+			hrp = binding.RootPart
+		end
+	end
+	if hrp ~= nil and hrp.Parent ~= nil then
+		local existing = hrp:FindFirstChild(DASH_CONSTRAINT_NAME)
+		if existing ~= nil then
+			existing:Destroy()
+		end
+	end
+end
+
+local function recordCombatIntentFacingHint(player: Player, rawIntent: unknown, rawPayload: unknown): ()
+	if typeof(rawIntent) ~= "string" or not FACING_SNAP_INTENTS[rawIntent] then
+		return
+	end
+	if typeof(rawPayload) ~= "table" then
+		return
+	end
+
+	local binding = _playerBindingsByUserId[player.UserId]
+	if binding == nil then
+		return
+	end
+
+	local tbl = rawPayload :: { [string]: unknown }
+	local dirXZ: Vector3? = nil
+
+	local rawDir = tbl["Direction"]
+	if typeof(rawDir) == "Vector3" then
+		dirXZ = tryFlattenXZ(rawDir :: Vector3)
+	end
+
+	if dirXZ == nil then
+		local rawTarget = tbl["TargetPosition"]
+		local hrp = binding.RootPart
+		if typeof(rawTarget) == "Vector3" and hrp ~= nil and hrp.Parent ~= nil then
+			dirXZ = tryFlattenXZ((rawTarget :: Vector3) - hrp.Position)
+		end
+	end
+
+	if dirXZ ~= nil then
+		_intendedFacingByEntityId[binding.EntityId] = {
+			Direction = dirXZ,
+			ReceivedAt = os.clock(),
+		}
+	end
 end
 
 local function cloneNumberMap(source: { [string]: number }): { [string]: number }
@@ -680,6 +834,11 @@ end
 
 local function destroyMonsterVisual(entityId: string): ()
 	_assignedMonsterSlotByEntityId[entityId] = nil
+	_monsterImpulseByEntityId[entityId] = nil
+	local activeLift = _liveLiftByEntityId[entityId]
+	if activeLift ~= nil and not activeLift.IsPlayer then
+		_liveLiftByEntityId[entityId] = nil
+	end
 	local entry = _monsterVisualsById[entityId]
 	if entry == nil then
 		return
@@ -901,6 +1060,422 @@ local function spawnStudioTrainingDummiesIfNeeded(playerRoot: BasePart): ()
 	})
 end
 
+local function computePlayerHrpOffset(binding: PlayerRigBinding): number
+	local hrp = binding.RootPart
+	local humanoid = binding.Humanoid
+	if humanoid ~= nil and humanoid.Parent ~= nil and hrp ~= nil and hrp.Parent ~= nil then
+		return math.max(2.6, humanoid.HipHeight + hrp.Size.Y * 0.5 + 0.15)
+	end
+	return 3.0
+end
+
+local function clampPositionToActiveArena(pos: Vector3): Vector3
+	local activeArena = Workspace:FindFirstChild(ACTIVE_ARENA_NAME)
+	if activeArena == nil or not activeArena:IsA("Model") then
+		return pos
+	end
+
+	local floor: BasePart? = nil
+	local geometry = activeArena:FindFirstChild("Geometry")
+	if geometry ~= nil then
+		local arenaFloor = geometry:FindFirstChild("ArenaFloor")
+		if arenaFloor ~= nil and arenaFloor:IsA("BasePart") then
+			floor = arenaFloor
+		end
+	end
+	if floor == nil and activeArena.PrimaryPart ~= nil then
+		floor = activeArena.PrimaryPart
+	end
+	if floor == nil then
+		return pos
+	end
+
+	local localPos = floor.CFrame:PointToObjectSpace(pos)
+	local maxHalfX = math.max(1.0, floor.Size.X * 0.5 - ARENA_WALL_INSET_STUDS)
+	local maxHalfZ = math.max(1.0, floor.Size.Z * 0.5 - ARENA_WALL_INSET_STUDS)
+	local clampedX = math.clamp(localPos.X, -maxHalfX, maxHalfX)
+	local clampedZ = math.clamp(localPos.Z, -maxHalfZ, maxHalfZ)
+	local worldClamped = floor.CFrame:PointToWorldSpace(Vector3.new(clampedX, localPos.Y, clampedZ))
+	return Vector3.new(worldClamped.X, pos.Y, worldClamped.Z)
+end
+
+local function resolveSafeFloorHeight(samplePos: Vector3, fallbackY: number): number
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+
+	local exclude: { Instance } = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character ~= nil then
+			table.insert(exclude, p.Character)
+		end
+	end
+
+	-- Exclude monster models in ActiveEncounter while keeping elevated platform BaseParts walkable.
+	local enc = Workspace:FindFirstChild(ENCOUNTER_FOLDER_NAME)
+	if enc ~= nil then
+		for _, child in ipairs(enc:GetChildren()) do
+			if child:IsA("Model") then
+				table.insert(exclude, child)
+			end
+		end
+	end
+
+	local projFolder = Workspace:FindFirstChild("CombatProjectiles")
+	if projFolder ~= nil then
+		table.insert(exclude, projFolder)
+	end
+	local vfxFolder = Workspace:FindFirstChild("CombatVfx")
+	if vfxFolder ~= nil then
+		table.insert(exclude, vfxFolder)
+	end
+
+	local activeArena = Workspace:FindFirstChild(ACTIVE_ARENA_NAME)
+	if activeArena ~= nil then
+		for _, ignoreName in ipairs({ "ClipWalls", "Backdrop", "Markers", "Interactables", "ExitPortalVisual" }) do
+			local sub = activeArena:FindFirstChild(ignoreName)
+			if sub ~= nil then
+				table.insert(exclude, sub)
+			end
+		end
+	end
+
+	params.FilterDescendantsInstances = exclude
+
+	local castStartY = math.max(samplePos.Y + 12.0, 26.0)
+	local hit = Workspace:Raycast(Vector3.new(samplePos.X, castStartY, samplePos.Z), Vector3.new(0, -70, 0), params)
+	if hit ~= nil and hit.Normal.Y >= 0.45 then
+		return hit.Position.Y
+	end
+
+	if activeArena ~= nil and activeArena:IsA("Model") then
+		local geometry = activeArena:FindFirstChild("Geometry")
+		local arenaFloor = if geometry ~= nil then geometry:FindFirstChild("ArenaFloor") else activeArena.PrimaryPart
+		if arenaFloor ~= nil and arenaFloor:IsA("BasePart") then
+			return arenaFloor.Position.Y + arenaFloor.Size.Y * 0.5
+		end
+	end
+
+	return fallbackY
+end
+
+local function clearLiveLiftForEntity(entityId: string, hrpOverride: BasePart?): ()
+	local activeLift = _liveLiftByEntityId[entityId]
+	_liveLiftByEntityId[entityId] = nil
+
+	if activeLift ~= nil and activeLift.AlignPosition ~= nil and activeLift.AlignPosition.Parent ~= nil then
+		activeLift.AlignPosition:Destroy()
+	end
+
+	local hrp = hrpOverride
+	if hrp == nil then
+		local binding = _playerBindingsByEntityId[entityId]
+		if binding ~= nil then
+			hrp = binding.RootPart
+		end
+	end
+	if hrp ~= nil and hrp.Parent ~= nil then
+		local existing = hrp:FindFirstChild(LIFT_CONSTRAINT_NAME)
+		if existing ~= nil then
+			existing:Destroy()
+		end
+	end
+end
+
+local function buildLiveMotionAdapter(): MotionService.LiveMotionAdapter
+	local adapter: MotionService.LiveMotionAdapter = {
+		GetCFrame = function(_self: MotionService.LiveMotionAdapter, entity: CombatTypes.Entity): CFrame?
+			local binding = _playerBindingsByEntityId[entity.Id]
+			if binding ~= nil and binding.RootPart ~= nil and binding.RootPart.Parent ~= nil then
+				return binding.RootPart.CFrame
+			end
+			local visual = _monsterVisualsById[entity.Id]
+			if visual ~= nil and visual.Model.Parent ~= nil and visual.PrimaryPart.Parent ~= nil then
+				return visual.PrimaryPart.CFrame
+			end
+			return nil
+		end,
+
+		SafeMove = function(
+			_self: MotionService.LiveMotionAdapter,
+			entity: CombatTypes.Entity,
+			targetCFrame: CFrame,
+			opts: CombatTypes.SafeMoveOpts?
+		): (boolean, CFrame)
+			local clampArena = if opts == nil or opts.ClampToArena == nil then true else opts.ClampToArena
+			local allowAirborne = opts ~= nil and opts.AllowAirborne == true
+			local zeroVel = if opts == nil or opts.ZeroVelocity == nil then true else opts.ZeroVelocity
+
+			local desiredPos = if clampArena
+				then clampPositionToActiveArena(targetCFrame.Position)
+				else targetCFrame.Position
+			local rot = targetCFrame.Rotation
+
+			local binding = _playerBindingsByEntityId[entity.Id]
+			if
+				binding ~= nil
+				and binding.Character ~= nil
+				and binding.Character.Parent ~= nil
+				and binding.RootPart ~= nil
+				and binding.RootPart.Parent ~= nil
+			then
+				local hrp = binding.RootPart
+				local offsetY = computePlayerHrpOffset(binding)
+				local floorY = resolveSafeFloorHeight(desiredPos, hrp.Position.Y - offsetY)
+				local minY = floorY + offsetY
+				local finalY = if allowAirborne then math.max(desiredPos.Y, minY) else minY
+				local placedCF = CFrame.new(desiredPos.X, finalY, desiredPos.Z) * rot
+
+				clearDashMotion(entity.Id, hrp)
+				local activeLift = _liveLiftByEntityId[entity.Id]
+				if activeLift ~= nil and activeLift.AlignPosition ~= nil and activeLift.AlignPosition.Parent ~= nil then
+					activeLift.FloorY = floorY
+					activeLift.AlignPosition.Position = Vector3.new(desiredPos.X, finalY, desiredPos.Z)
+				end
+
+				binding.Character:PivotTo(placedCF)
+				if zeroVel then
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.AssemblyAngularVelocity = Vector3.zero
+				end
+				entity.CFrame = hrp.CFrame
+				return true, hrp.CFrame
+			end
+
+			local visual = _monsterVisualsById[entity.Id]
+			if visual ~= nil and visual.Model.Parent ~= nil and visual.PrimaryPart.Parent ~= nil then
+				local offsetY = computeModelBottomOffset(visual.Model, visual.PrimaryPart)
+				local floorY = resolveSafeFloorHeight(desiredPos, visual.BaseCFrame.Position.Y - offsetY)
+				local minY = floorY + offsetY
+				local finalY = if allowAirborne then math.max(desiredPos.Y, minY) else minY
+				local placedCF = CFrame.new(desiredPos.X, finalY, desiredPos.Z) * rot
+
+				_monsterImpulseByEntityId[entity.Id] = nil
+				visual.BaseCFrame = placedCF
+				visual.RecoilOffset = Vector3.zero
+
+				local activeLift = _liveLiftByEntityId[entity.Id]
+				if activeLift ~= nil then
+					activeLift.FloorY = floorY
+					activeLift.BottomOffset = offsetY
+					if allowAirborne then
+						activeLift.TargetY = finalY
+					end
+				end
+
+				visual.Model:PivotTo(placedCF)
+				if not visual.PrimaryPart.Anchored and zeroVel then
+					visual.PrimaryPart.AssemblyLinearVelocity = Vector3.zero
+					visual.PrimaryPart.AssemblyAngularVelocity = Vector3.zero
+				end
+				entity.CFrame = placedCF
+				return true, placedCF
+			end
+
+			local fallbackFloorY = resolveSafeFloorHeight(desiredPos, desiredPos.Y)
+			local fallbackY = if allowAirborne then math.max(desiredPos.Y, fallbackFloorY) else fallbackFloorY
+			local fallbackCF = CFrame.new(desiredPos.X, fallbackY, desiredPos.Z) * rot
+			entity.CFrame = fallbackCF
+			return true, fallbackCF
+		end,
+
+		ApplyImpulse = function(
+			_self: MotionService.LiveMotionAdapter,
+			entity: CombatTypes.Entity,
+			velocityVector: Vector3,
+			durationSeconds: number
+		): boolean
+			local binding = _playerBindingsByEntityId[entity.Id]
+			if binding ~= nil and binding.RootPart ~= nil and binding.RootPart.Parent ~= nil then
+				local hrp = binding.RootPart
+				if hrp.Anchored then
+					return false
+				end
+				clearDashMotion(entity.Id, hrp)
+				if durationSeconds <= 0.05 then
+					hrp.AssemblyLinearVelocity = velocityVector
+					return true
+				end
+
+				local rootAttachment = ensureAttachment(hrp, "VfxCenter", CFrame.identity)
+				local lv = Instance.new("LinearVelocity")
+				lv.Name = DASH_CONSTRAINT_NAME
+				lv.Attachment0 = rootAttachment
+				lv.RelativeTo = Enum.ActuatorRelativeTo.World
+				lv.ForceLimitMode = Enum.ForceLimitMode.Magnitude
+				lv.MaxForce = DASH_LINEAR_MAX_FORCE
+
+				if math.abs(velocityVector.Y) < 0.5 then
+					lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+					lv.PrimaryTangentAxis = Vector3.xAxis
+					lv.SecondaryTangentAxis = Vector3.zAxis
+					lv.PlaneVelocity = Vector2.new(velocityVector.X, velocityVector.Z)
+				else
+					lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+					lv.VectorVelocity = velocityVector
+				end
+				lv.Parent = hrp
+
+				_dashImpulseByEntityId[entity.Id] = {
+					Velocity = nil,
+					Constraint = lv,
+					EndsAt = os.clock() + durationSeconds,
+				}
+				return true
+			end
+
+			local visual = _monsterVisualsById[entity.Id]
+			if visual ~= nil and visual.Model.Parent ~= nil and visual.PrimaryPart.Parent ~= nil then
+				if visual.PrimaryPart.Anchored then
+					_monsterImpulseByEntityId[entity.Id] = {
+						Velocity = velocityVector,
+						EndsAt = os.clock() + durationSeconds,
+					}
+				else
+					visual.PrimaryPart.AssemblyLinearVelocity = velocityVector
+				end
+				return true
+			end
+
+			entity.CFrame = entity.CFrame + velocityVector * durationSeconds
+			return true
+		end,
+
+		StartLift = function(
+			_self: MotionService.LiveMotionAdapter,
+			entity: CombatTypes.Entity,
+			heightOffset: number,
+			_durationSeconds: number
+		): boolean
+			local binding = _playerBindingsByEntityId[entity.Id]
+			if binding ~= nil and binding.RootPart ~= nil and binding.RootPart.Parent ~= nil then
+				local hrp = binding.RootPart
+				clearDashMotion(entity.Id, hrp)
+				clearLiveLiftForEntity(entity.Id, hrp)
+
+				local offsetY = computePlayerHrpOffset(binding)
+				local floorY = resolveSafeFloorHeight(hrp.Position, hrp.Position.Y - offsetY)
+				local holdY = floorY + offsetY + math.max(0, heightOffset)
+				local holdPos = Vector3.new(hrp.Position.X, holdY, hrp.Position.Z)
+
+				local rootAttachment = ensureAttachment(hrp, "VfxCenter", CFrame.identity)
+				local align = Instance.new("AlignPosition")
+				align.Name = LIFT_CONSTRAINT_NAME
+				align.Mode = Enum.PositionAlignmentMode.OneAttachment
+				align.Attachment0 = rootAttachment
+				align.Position = holdPos
+				align.MaxForce = LIFT_ALIGN_MAX_FORCE
+				align.Responsiveness = 30
+				align.RigidityEnabled = false
+				align.Parent = hrp
+
+				hrp.AssemblyLinearVelocity = Vector3.zero
+				_liveLiftByEntityId[entity.Id] = {
+					EntityId = entity.Id,
+					IsPlayer = true,
+					AlignPosition = align,
+					TargetY = holdY,
+					FloorY = floorY,
+					BottomOffset = offsetY,
+				}
+				return true
+			end
+
+			local visual = _monsterVisualsById[entity.Id]
+			if visual ~= nil and visual.Model.Parent ~= nil and visual.PrimaryPart.Parent ~= nil then
+				local offsetY = computeModelBottomOffset(visual.Model, visual.PrimaryPart)
+				local existingLift = _liveLiftByEntityId[entity.Id]
+				local floorY = if existingLift ~= nil
+					then existingLift.FloorY
+					else resolveSafeFloorHeight(visual.BaseCFrame.Position, visual.BaseCFrame.Position.Y - offsetY)
+				local targetY = floorY + offsetY + math.max(0, heightOffset)
+
+				_liveLiftByEntityId[entity.Id] = {
+					EntityId = entity.Id,
+					IsPlayer = false,
+					AlignPosition = nil,
+					TargetY = targetY,
+					FloorY = floorY,
+					BottomOffset = offsetY,
+				}
+				return true
+			end
+
+			local pos = entity.CFrame.Position
+			entity.CFrame = CFrame.new(pos.X, pos.Y + math.max(0, heightOffset), pos.Z) * entity.CFrame.Rotation
+			return true
+		end,
+
+		ReleaseLift = function(
+			_self: MotionService.LiveMotionAdapter,
+			entity: CombatTypes.Entity,
+			slamFloor: boolean
+		): boolean
+			local activeLift = _liveLiftByEntityId[entity.Id]
+			local hadLift = activeLift ~= nil
+
+			local binding = _playerBindingsByEntityId[entity.Id]
+			if
+				binding ~= nil
+				and binding.Character ~= nil
+				and binding.Character.Parent ~= nil
+				and binding.RootPart ~= nil
+				and binding.RootPart.Parent ~= nil
+			then
+				local hrp = binding.RootPart
+				clearLiveLiftForEntity(entity.Id, hrp)
+
+				local offsetY = computePlayerHrpOffset(binding)
+				local floorY = resolveSafeFloorHeight(hrp.Position, if activeLift ~= nil then activeLift.FloorY else (hrp.Position.Y - offsetY))
+				if slamFloor then
+					local landedCF = CFrame.new(hrp.Position.X, floorY + offsetY, hrp.Position.Z) * hrp.CFrame.Rotation
+					binding.Character:PivotTo(landedCF)
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.AssemblyAngularVelocity = Vector3.zero
+					entity.CFrame = hrp.CFrame
+				else
+					local curVel = hrp.AssemblyLinearVelocity
+					hrp.AssemblyLinearVelocity = Vector3.new(curVel.X, math.min(curVel.Y, 0), curVel.Z)
+				end
+				return hadLift
+			end
+
+			clearLiveLiftForEntity(entity.Id, nil)
+
+			local visual = _monsterVisualsById[entity.Id]
+			if visual ~= nil and visual.Model.Parent ~= nil and visual.PrimaryPart.Parent ~= nil then
+				local offsetY = computeModelBottomOffset(visual.Model, visual.PrimaryPart)
+				local basePos = visual.BaseCFrame.Position
+				local floorY = resolveSafeFloorHeight(basePos, if activeLift ~= nil then activeLift.FloorY else (basePos.Y - offsetY))
+				local landedCF = CFrame.new(basePos.X, floorY + offsetY, basePos.Z) * visual.BaseCFrame.Rotation
+				visual.BaseCFrame = landedCF
+				visual.RecoilOffset = Vector3.zero
+				visual.Model:PivotTo(landedCF)
+				entity.CFrame = landedCF
+				return hadLift
+			end
+
+			return hadLift
+		end,
+
+		ClearEntity = function(_self: MotionService.LiveMotionAdapter, entityId: string): ()
+			clearLiveLiftForEntity(entityId, nil)
+			clearDashMotion(entityId, nil)
+			_monsterImpulseByEntityId[entityId] = nil
+		end,
+
+		OnRoomCleanup = function(_self: MotionService.LiveMotionAdapter): ()
+			for entityId in pairs(table.clone(_liveLiftByEntityId)) do
+				clearLiveLiftForEntity(entityId, nil)
+			end
+			table.clear(_liveLiftByEntityId)
+			table.clear(_monsterImpulseByEntityId)
+		end,
+	}
+
+	return adapter
+end
+
 local function teleportBindingToSurfaceCFrame(binding: PlayerRigBinding, surfaceCF: CFrame): boolean
 	local character = binding.Character
 	local hrp = binding.RootPart
@@ -914,7 +1489,7 @@ local function teleportBindingToSurfaceCFrame(binding: PlayerRigBinding, surface
 		hrpOffsetY = math.max(2.6, humanoid.HipHeight + hrp.Size.Y * 0.5 + 0.35)
 	end
 
-	_dashImpulseByEntityId[binding.EntityId] = nil
+	clearDashMotion(binding.EntityId, hrp)
 	local placedCF = CFrame.new(surfaceCF.Position + Vector3.new(0, hrpOffsetY, 0)) * surfaceCF.Rotation
 	character:PivotTo(placedCF)
 	hrp.AssemblyLinearVelocity = Vector3.zero
@@ -1007,7 +1582,8 @@ local function bindPlayerCharacter(binding: PlayerRigBinding, character: Model):
 	binding.DiedConn = humanoid.Died:Connect(function()
 		HitboxService:CancelEntityHitboxes(entity.Id)
 		_swingByEntityId[entity.Id] = nil
-		_dashImpulseByEntityId[entity.Id] = nil
+		clearDashMotion(entity.Id, hrp)
+		clearLiveLiftForEntity(entity.Id, hrp)
 		LiveHitboxAdapter:BindWeaponModel(entity.Id, nil)
 	end)
 
@@ -1045,9 +1621,27 @@ local function applyDashPhysics(entityId: string, payload: PresentationBus.Prese
 	local rawIFrames = payload["IFrameSeconds"]
 	local iframeSeconds = if typeof(rawIFrames) == "number" then math.max(0.10, rawIFrames) else 0.22
 
-	-- DefenseService:TryDash displaced entity.CFrame along dash direction; extract horizontal travel dir.
+	-- DefenseService:TryDash displaced entity.CFrame along finalDir * distance; fall back to cached
+	-- ModifyDash direction -> fresh CombatIntent facing hint -> HRP LookVector.
 	local delta = entity.CFrame.Position - hrp.Position
-	local dashDir = if delta.Magnitude > 0.25 then flattenXZ(delta) else flattenXZ(hrp.CFrame.LookVector)
+	local dashDir: Vector3
+	local cachedDashDir = _lastDashDirByEntityId[entityId]
+	_lastDashDirByEntityId[entityId] = nil
+
+	if delta.Magnitude > 0.25 then
+		dashDir = flattenXZ(delta)
+	elseif cachedDashDir ~= nil then
+		dashDir = cachedDashDir
+	else
+		local hint = _intendedFacingByEntityId[entityId]
+		if hint ~= nil and (os.clock() - hint.ReceivedAt) <= FACING_HINT_TTL_SECONDS then
+			dashDir = hint.Direction
+		else
+			dashDir = flattenXZ(hrp.CFrame.LookVector)
+		end
+	end
+
+	clearDashMotion(entityId, hrp)
 
 	if isBlink then
 		-- Instant safe raycasted blink displacement (no BodyVelocity, never clips into solid walls).
@@ -1068,18 +1662,34 @@ local function applyDashPhysics(entityId: string, payload: PresentationBus.Prese
 			targetPos = hrp.Position + dashDir * safeDist
 		end
 
-		local targetCF = CFrame.new(targetPos) * hrp.CFrame.Rotation
+		local targetCF = CFrame.lookAt(targetPos, targetPos + dashDir, Vector3.yAxis)
 		binding.Character:PivotTo(targetCF)
 		hrp.AssemblyLinearVelocity = Vector3.new(0, math.min(hrp.AssemblyLinearVelocity.Y, 0), 0)
 		entity.CFrame = hrp.CFrame
 	else
-		-- Crisp AssemblyLinearVelocity impulse (NO BodyVelocity!).
-		local dashSpeed = math.clamp(distance / math.max(0.15, iframeSeconds), 48, 92)
-		local impulseVel = Vector3.new(dashDir.X * dashSpeed, math.max(hrp.AssemblyLinearVelocity.Y, 2.5), dashDir.Z * dashSpeed)
-		hrp.AssemblyLinearVelocity = impulseVel
+		-- World-space XZ-plane LinearVelocity replicates natively to the client network owner so
+		-- dashing while moving in WASD achieves full distance & duration without Humanoid friction
+		-- or server hrp.CFrame writes cutting momentum (Y gravity remains completely unconstrained).
+		local duration = math.clamp(iframeSeconds, 0.16, 0.30)
+		local dashSpeed = math.clamp(distance / duration, 48, 96)
+		local rootAttachment = ensureAttachment(hrp, "VfxCenter", CFrame.identity)
+
+		local lv = Instance.new("LinearVelocity")
+		lv.Name = DASH_CONSTRAINT_NAME
+		lv.Attachment0 = rootAttachment
+		lv.RelativeTo = Enum.ActuatorRelativeTo.World
+		lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+		lv.PrimaryTangentAxis = Vector3.xAxis
+		lv.SecondaryTangentAxis = Vector3.zAxis
+		lv.PlaneVelocity = Vector2.new(dashDir.X * dashSpeed, dashDir.Z * dashSpeed)
+		lv.ForceLimitMode = Enum.ForceLimitMode.Magnitude
+		lv.MaxForce = DASH_LINEAR_MAX_FORCE
+		lv.Parent = hrp
+
 		_dashImpulseByEntityId[entityId] = {
-			Velocity = Vector3.new(dashDir.X * dashSpeed, 0, dashDir.Z * dashSpeed),
-			EndsAt = os.clock() + math.min(0.14, iframeSeconds * 0.65),
+			Velocity = nil,
+			Constraint = lv,
+			EndsAt = os.clock() + duration,
 		}
 		entity.CFrame = hrp.CFrame
 	end
@@ -1091,11 +1701,13 @@ local function applyLungePhysics(entityId: string, displacement: Vector3): ()
 		return
 	end
 	local hrp = binding.RootPart
+	clearDashMotion(entityId, hrp)
 	local dir = flattenXZ(displacement)
 	local speed = math.clamp(displacement.Magnitude * 6.5, 36, 72)
 	hrp.AssemblyLinearVelocity = Vector3.new(dir.X * speed, math.max(hrp.AssemblyLinearVelocity.Y, 2), dir.Z * speed)
 	_dashImpulseByEntityId[entityId] = {
 		Velocity = Vector3.new(dir.X * speed, 0, dir.Z * speed),
+		Constraint = nil,
 		EndsAt = os.clock() + 0.12,
 	}
 end
@@ -1152,6 +1764,8 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 	elseif eventType == "WeaponM1" or eventType == "WeaponCritical" or eventType == "WeaponM2" then
 		local entityId = payload["EntityId"]
 		if typeof(entityId) == "string" then
+			snapPlayerFacingXZ(entityId, nil)
+
 			local windup = if typeof(payload["WindupSeconds"]) == "number" then payload["WindupSeconds"] :: number else 0.14
 			local active = if typeof(payload["ActiveSeconds"]) == "number" then payload["ActiveSeconds"] :: number else 0.12
 			local recovery = if typeof(payload["RecoverySeconds"]) == "number" then payload["RecoverySeconds"] :: number else 0.18
@@ -1185,6 +1799,8 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 		if typeof(entityId) == "string" then
 			HitboxService:CancelEntityHitboxes(entityId)
 			_swingByEntityId[entityId] = nil
+			-- Do NOT write hrp.CFrame or overwrite entity.CFrame here: DefenseService already displaced
+			-- entity.CFrame along the dash vector and server CFrame writes stall client-owned velocity.
 			applyDashPhysics(entityId, payload)
 			markEntityHudDirty(entityId)
 		end
@@ -1232,7 +1848,9 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 		if typeof(victimId) == "string" then
 			HitboxService:CancelEntityHitboxes(victimId)
 			_swingByEntityId[victimId] = nil
-			_dashImpulseByEntityId[victimId] = nil
+			clearDashMotion(victimId, nil)
+			clearLiveLiftForEntity(victimId, nil)
+			_monsterImpulseByEntityId[victimId] = nil
 
 			local monsterVisual = _monsterVisualsById[victimId]
 			if monsterVisual ~= nil then
@@ -1265,11 +1883,33 @@ local function handlePresentationEvent(eventType: string, payload: PresentationB
 		if typeof(killerId) == "string" then
 			markEntityHudDirty(killerId)
 		end
+	elseif eventType == "StatusApplied" then
+		local entityId = payload["EntityId"]
+		local statusId = payload["StatusId"]
+		if typeof(entityId) == "string" then
+			if statusId == "Stun" or statusId == "Suspend" then
+				_swingByEntityId[entityId] = nil
+			end
+			markEntityHudDirty(entityId)
+		end
+	elseif eventType == "ArenaLoaded" then
+		MotionService:OnRoomCleanup()
+	elseif eventType == "ScrollCast" then
+		local entityId = payload["EntityId"]
+		if typeof(entityId) == "string" then
+			local fallbackDir: Vector3? = nil
+			local rawTarget = payload["TargetPosition"]
+			local binding = _playerBindingsByEntityId[entityId]
+			if typeof(rawTarget) == "Vector3" and binding ~= nil and binding.RootPart ~= nil and binding.RootPart.Parent ~= nil then
+				fallbackDir = tryFlattenXZ((rawTarget :: Vector3) - binding.RootPart.Position)
+			end
+			snapPlayerFacingXZ(entityId, fallbackDir)
+			markEntityHudDirty(entityId)
+		end
 	elseif
 		eventType == "ShieldGranted"
 		or eventType == "ShieldBreak"
 		or eventType == "EntityHealed"
-		or eventType == "ScrollCast"
 		or eventType == "ScrollLearned"
 		or eventType == "ScrollBurned"
 		or eventType == "RuneEquipped"
@@ -1376,7 +2016,17 @@ function WorldBridge:Init(): ()
 
 	getOrCreateEncounterFolder()
 	LiveHitboxAdapter:Init()
-	_runStateSyncRemote = Remotes.GetGameRemotes().RunStateSync
+	MotionService:SetLiveAdapter(buildLiveMotionAdapter())
+	local gameRemotes = Remotes.GetGameRemotes()
+	_runStateSyncRemote = gameRemotes.RunStateSync
+
+	if _combatIntentConn ~= nil then
+		_combatIntentConn:Disconnect()
+		_combatIntentConn = nil
+	end
+	if RunService:IsServer() then
+		_combatIntentConn = gameRemotes.CombatIntent.OnServerEvent:Connect(recordCombatIntentFacingHint)
+	end
 
 	if _presentationHandle ~= nil then
 		_presentationHandle:Disconnect()
@@ -1392,6 +2042,30 @@ function WorldBridge:AttachPlayer(player: Player, entity: CombatTypes.Entity): (
 	WorldBridge:DetachPlayer(player)
 
 	grantStudioTestScrollsIfEmpty(entity)
+
+	local busHandles: { CombatTypes.DisconnectHandle } = {
+		entity.Bus.ModifyM1:Subscribe(function(_ctx: CombatTypes.ActionContext)
+			snapPlayerFacingXZ(entity.Id, nil)
+		end, 1),
+		entity.Bus.ModifyM2:Subscribe(function(_ctx: CombatTypes.ActionContext)
+			snapPlayerFacingXZ(entity.Id, nil)
+		end, 1),
+		entity.Bus.ModifyScrollCast:Subscribe(function(ctx: CombatTypes.ScrollCastContext)
+			local fallbackDir: Vector3? = nil
+			local playerBinding = _playerBindingsByEntityId[entity.Id]
+			if ctx.TargetPosition ~= nil and playerBinding ~= nil and playerBinding.RootPart ~= nil and playerBinding.RootPart.Parent ~= nil then
+				fallbackDir = tryFlattenXZ(ctx.TargetPosition - playerBinding.RootPart.Position)
+			end
+			snapPlayerFacingXZ(entity.Id, fallbackDir)
+		end, 1),
+		entity.Bus.ModifyDash:Subscribe(function(ctx: CombatTypes.DashContext)
+			-- Record intended dash direction without writing hrp.CFrame on the server (avoids stalling client momentum).
+			local dashDir = tryFlattenXZ(ctx.Direction)
+			if dashDir ~= nil then
+				_lastDashDirByEntityId[entity.Id] = dashDir
+			end
+		end, 1),
+	}
 
 	local binding: PlayerRigBinding = {
 		Player = player,
@@ -1409,6 +2083,7 @@ function WorldBridge:AttachPlayer(player: Player, entity: CombatTypes.Entity): (
 		LastHudVitalsHash = "",
 		CharacterAddedConn = nil,
 		DiedConn = nil,
+		BusHandles = busHandles,
 	}
 
 	_playerBindingsByUserId[player.UserId] = binding
@@ -1433,9 +2108,17 @@ function WorldBridge:DetachPlayer(player: Player): ()
 
 	_playerBindingsByUserId[player.UserId] = nil
 	_playerBindingsByEntityId[binding.EntityId] = nil
+	_intendedFacingByEntityId[binding.EntityId] = nil
+	_lastDashDirByEntityId[binding.EntityId] = nil
 	_swingByEntityId[binding.EntityId] = nil
-	_dashImpulseByEntityId[binding.EntityId] = nil
+	clearDashMotion(binding.EntityId, binding.RootPart)
+	clearLiveLiftForEntity(binding.EntityId, binding.RootPart)
 	_hudDirtyByEntityId[binding.EntityId] = nil
+
+	for _, handle in ipairs(binding.BusHandles) do
+		handle:Disconnect()
+	end
+	table.clear(binding.BusHandles)
 
 	if binding.CharacterAddedConn ~= nil then
 		binding.CharacterAddedConn:Disconnect()
@@ -1477,17 +2160,16 @@ function WorldBridge:Tick(dt: number): ()
 		local hrp = binding.RootPart
 		local humanoid = binding.Humanoid
 		if hrp ~= nil and hrp.Parent ~= nil then
-			-- Maintain brief crisp AssemblyLinearVelocity impulse during standard Dash / Knife lunge.
+			-- Maintain brief Knife lunge velocity or expire XZ Dash LinearVelocity cleanly at EndsAt.
 			local dashImpulse = _dashImpulseByEntityId[entity.Id]
 			if dashImpulse ~= nil then
 				if now < dashImpulse.EndsAt then
-					hrp.AssemblyLinearVelocity = Vector3.new(
-						dashImpulse.Velocity.X,
-						hrp.AssemblyLinearVelocity.Y,
-						dashImpulse.Velocity.Z
-					)
+					if dashImpulse.Constraint == nil and dashImpulse.Velocity ~= nil then
+						local vel = dashImpulse.Velocity
+						hrp.AssemblyLinearVelocity = Vector3.new(vel.X, hrp.AssemblyLinearVelocity.Y, vel.Z)
+					end
 				else
-					_dashImpulseByEntityId[entity.Id] = nil
+					clearDashMotion(entity.Id, hrp)
 				end
 			end
 
@@ -1535,6 +2217,8 @@ function WorldBridge:Tick(dt: number): ()
 				end
 			end
 
+			targetSpeed *= StatusEffectService:GetMoveSpeedMultiplier(entity, now)
+
 			if math.abs(binding.LastWalkSpeed - targetSpeed) > 0.05 then
 				humanoid.WalkSpeed = targetSpeed
 				binding.LastWalkSpeed = targetSpeed
@@ -1556,14 +2240,51 @@ function WorldBridge:Tick(dt: number): ()
 			activeMonsterIds[entity.Id] = true
 			local visual = ensureMonsterMirrored(entity)
 			if visual ~= nil then
+				local visualMoved = false
+
+				-- Step anchored monster kinematic impulse clamped cleanly inside playable arena bounds.
+				local monsterImpulse = _monsterImpulseByEntityId[entity.Id]
+				if monsterImpulse ~= nil then
+					if now < monsterImpulse.EndsAt and visual.PrimaryPart.Anchored then
+						local nextRawPos = visual.BaseCFrame.Position + monsterImpulse.Velocity * dt
+						local clampedPos = clampPositionToActiveArena(nextRawPos)
+						local offsetY = computeModelBottomOffset(visual.Model, visual.PrimaryPart)
+						local floorY = resolveSafeFloorHeight(clampedPos, visual.BaseCFrame.Position.Y - offsetY)
+						local finalY = if _liveLiftByEntityId[entity.Id] ~= nil
+							then visual.BaseCFrame.Position.Y
+							else (floorY + offsetY)
+						visual.BaseCFrame = CFrame.new(clampedPos.X, finalY, clampedPos.Z) * visual.BaseCFrame.Rotation
+						visualMoved = true
+					else
+						_monsterImpulseByEntityId[entity.Id] = nil
+					end
+				end
+
+				-- Step smooth anchored monster vertical lift toward floorY + heightOffset.
+				local activeLift = _liveLiftByEntityId[entity.Id]
+				if activeLift ~= nil and not activeLift.IsPlayer and visual.PrimaryPart.Anchored then
+					local curPos = visual.BaseCFrame.Position
+					local alpha = 1 - math.exp(-MONSTER_LIFT_SMOOTH_RATE * dt)
+					local nextY = curPos.Y + (activeLift.TargetY - curPos.Y) * alpha
+					if math.abs(nextY - curPos.Y) > 0.005 then
+						visual.BaseCFrame = CFrame.new(curPos.X, nextY, curPos.Z) * visual.BaseCFrame.Rotation
+						visualMoved = true
+					end
+				end
+
 				if visual.RecoilOffset.Magnitude > 0.02 then
 					local decay = math.exp(-10 * dt)
 					visual.RecoilOffset *= decay
 					if visual.RecoilOffset.Magnitude <= 0.02 then
 						visual.RecoilOffset = Vector3.zero
 					end
-					visual.Model:PivotTo(visual.BaseCFrame + visual.RecoilOffset)
-					entity.CFrame = visual.BaseCFrame + visual.RecoilOffset
+					visualMoved = true
+				end
+
+				if visualMoved then
+					local finalCF = visual.BaseCFrame + visual.RecoilOffset
+					visual.Model:PivotTo(finalCF)
+					entity.CFrame = finalCF
 				end
 
 				if entity.CombatState == "Dead" or entity.HP <= 0 then
@@ -1586,6 +2307,10 @@ function WorldBridge:Tick(dt: number): ()
 end
 
 function WorldBridge:Reset(): ()
+	if _combatIntentConn ~= nil then
+		_combatIntentConn:Disconnect()
+		_combatIntentConn = nil
+	end
 	if _presentationHandle ~= nil then
 		_presentationHandle:Disconnect()
 		_presentationHandle = nil
@@ -1596,11 +2321,22 @@ function WorldBridge:Reset(): ()
 	for entityId in pairs(table.clone(_monsterVisualsById)) do
 		destroyMonsterVisual(entityId)
 	end
+	for entityId in pairs(table.clone(_dashImpulseByEntityId)) do
+		clearDashMotion(entityId, nil)
+	end
+	for entityId in pairs(table.clone(_liveLiftByEntityId)) do
+		clearLiveLiftForEntity(entityId, nil)
+	end
+	table.clear(_intendedFacingByEntityId)
+	table.clear(_lastDashDirByEntityId)
 	table.clear(_swingByEntityId)
 	table.clear(_dashImpulseByEntityId)
+	table.clear(_monsterImpulseByEntityId)
+	table.clear(_liveLiftByEntityId)
 	table.clear(_hudDirtyByEntityId)
 	table.clear(_dummySpecsByEntityId)
 	table.clear(_assignedMonsterSlotByEntityId)
+	MotionService:SetLiveAdapter(nil)
 	LiveHitboxAdapter:Reset()
 	_studioDummiesSpawned = false
 	_startClearingActive = false

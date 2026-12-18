@@ -16,24 +16,6 @@ local HITBOX: CombatTypes.HitboxSpec = {
 	IncludeAllies = false,
 }
 
-type LiveProjectileRequest = {
-	Source: CombatTypes.Entity,
-	Spec: CombatTypes.HitboxSpec,
-	Origin: CFrame?,
-	TargetPosition: Vector3?,
-	WindupSeconds: number?,
-	ProjectileId: string?,
-	VfxKey: string?,
-	SfxKey: string?,
-	OnLaunch: (() -> ())?,
-	OnTargetHit: (target: CombatTypes.Entity, hitPosition: Vector3) -> (),
-	OnComplete: ((cancelled: boolean) -> ())?,
-}
-
-type LiveProjectileApi = {
-	LaunchProjectile: ((self: CombatTypes.CombatAPI, request: LiveProjectileRequest) -> boolean)?,
-}
-
 local Aether_ArcaneLance: ContentTypes.ScrollDef = {
 	Id = "Aether_ArcaneLance",
 	PackId = ContentIds.Packs.Base,
@@ -94,11 +76,11 @@ local Aether_ArcaneLance: ContentTypes.ScrollDef = {
 			end
 		end
 
-		-- Optional live-adapter seam: launches a physical Y-ignored auto-pitch projectile on live servers;
+		-- Properly typed optional live-adapter seam: launches a physical Y-ignored auto-pitch projectile on live servers;
 		-- falls straight through to the synchronous pure-math query when headless / BackendTestHarness.
-		local maybeLiveApi = (api :: unknown) :: LiveProjectileApi
-		if maybeLiveApi.LaunchProjectile ~= nil then
-			local launched = maybeLiveApi.LaunchProjectile(api, {
+		local launchFn = api.LaunchProjectile
+		if launchFn ~= nil then
+			local launched = launchFn(api, {
 				Source = caster,
 				Spec = HITBOX,
 				Origin = origin,

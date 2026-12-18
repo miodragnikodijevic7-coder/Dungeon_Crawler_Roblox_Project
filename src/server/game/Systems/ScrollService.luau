@@ -17,6 +17,11 @@ local EntityManager = require(ServerScriptService.Shared.EntityManager)
 local PresentationBus = require(ServerScriptService.Shared.PresentationBus)
 local Services = require(ServerScriptService.Shared.Services)
 
+local AbilityContext = require(script.Parent.Parent.Combat.AbilityContext)
+local DefenseService = require(script.Parent.Parent.Combat.DefenseService)
+local ManaService = require(script.Parent.Parent.Combat.ManaService)
+local MotionService = require(script.Parent.Parent.Combat.MotionService)
+
 export type ScrollRollOptions = {
 	ClassId: string?,
 	Rarity: ContentTypes.RarityType?,
@@ -55,24 +60,52 @@ local MAX_SCROLL_TIER = 6
 local TIER_POWER_STEP = 0.20
 local SCROLL_BURN_SOURCE = "ScrollBurn"
 
-local RARITY_WEIGHTS: { [string]: number } = table.freeze({
+local RARITY_WEIGHTS: { [string]: number } = {
 	Common = 50,
 	Uncommon = 30,
 	Rare = 15,
 	Epic = 4,
 	Legendary = 1,
 	Mythic = 0.5,
-})
+}
+table.freeze(RARITY_WEIGHTS)
 
-local DEFAULT_BURN_STAT_BONUSES: { [string]: number } = table.freeze({
+local DEFAULT_BURN_STAT_BONUSES: { [string]: number } = {
 	AttackPower = 3,
 	MaxHP = 10,
 	MaxMana = 10,
 	MaxPoise = 8,
 	MoveSpeed = 0.5,
-})
+}
+table.freeze(DEFAULT_BURN_STAT_BONUSES)
 
 local _burnModSeq = 0
+local _clockOverride: (() -> number)? = nil
+
+local function getNow(now: number?): number
+	if now ~= nil then
+		return now
+	end
+	if _clockOverride ~= nil then
+		return _clockOverride()
+	end
+	return os.clock()
+end
+
+local function resolveScrollDamageType(element: ContentTypes.ElementType): CombatTypes.DamageType
+	if element == "Earth" then
+		return "Earth"
+	elseif element == "Water" then
+		return "Water"
+	elseif element == "Fire" then
+		return "Fire"
+	elseif element == "Air" then
+		return "Air"
+	elseif element == "Spirit" then
+		return "Spirit"
+	end
+	return "Aether"
+end
 
 local function getScrollDef(scrollId: string): ContentTypes.ScrollDef?
 	if ContentRegistry:GetCategory(scrollId) ~= "Scrolls" then
@@ -134,6 +167,10 @@ ScrollService.MaxScrollTier = MAX_SCROLL_TIER
 ScrollService.CooldownPrefix = SCROLL_COOLDOWN_PREFIX
 ScrollService.DefaultBurnStatBonuses = DEFAULT_BURN_STAT_BONUSES
 
+function ScrollService:SetClock(clockFn: (() -> number)?): ()
+	_clockOverride = clockFn
+end
+
 function ScrollService:GetScrollCooldownKey(scrollId: string): string
 	return SCROLL_COOLDOWN_PREFIX .. scrollId
 end
@@ -143,7 +180,7 @@ function ScrollService:GetScrollTier(entity: CombatTypes.Entity, scrollId: strin
 end
 
 function ScrollService:GetCooldownRemaining(entity: CombatTypes.Entity, scrollId: string, now: number?): number
-	local currentTime = if now ~= nil then now else os.clock()
+	local currentTime = getNow(now)
 	local expiresAt = entity.Cooldowns[SCROLL_COOLDOWN_PREFIX .. scrollId] or 0
 	return math.max(0, expiresAt - currentTime)
 end
@@ -475,13 +512,19 @@ function ScrollService:CastScroll(
 	targetPos: Vector3?,
 	now: number?
 ): (boolean, string?, CombatTypes.ScrollCastContext?)
-	if entity.CombatState == "Dead" or entity.HP <= 0 then
-		return false, "EntityDead", nil
+	local slot = math.floor(slotIndex)
+	if slot < 1 or slot > MAX_SCROLL_SLOTS then
+		return false, "InvalidScrollSlot", nil
 	end
 
-	local slot = math.floor(slotIndex)
+	local currentTime = getNow(now)
+	local canAct, blockReason = DefenseService:CanPerformAction(entity, currentTime, "Scroll")
+	if not canAct then
+		return false, blockReason, nil
+	end
+
 	local scrollId = entity.Equipped.ScrollIds[slot]
-	if scrollId == nil then
+	if scrollId == nil or scrollId == "" then
 		return false, "EmptyScrollSlot", nil
 	end
 
@@ -490,17 +533,40 @@ function ScrollService:CastScroll(
 		return false, "UnknownScroll", nil
 	end
 
-	local currentTime = if now ~= nil then now else os.clock()
+	local cooldownKey = SCROLL_COOLDOWN_PREFIX .. scrollId
+	if (entity.Cooldowns[cooldownKey] or 0) > currentTime then
+		return false, "OnCooldown", nil
+	end
+
 	local tier = entity.Equipped.ScrollTiers[scrollId] or 1
 	local powerMult = 1.0 + (tier - 1) * TIER_POWER_STEP
-	local cdr = math.clamp(entity.CooldownReduction, 0, 0.80)
-	local effectiveCooldown = math.max(0, scrollDef.Cooldown * (1 - cdr))
 
-	local presentation: CombatTypes.PresentationKeys = {
-		AnimKey = if scrollDef.Presentation ~= nil then scrollDef.Presentation.AnimKey else nil,
-		VfxKey = if scrollDef.Presentation ~= nil then scrollDef.Presentation.VfxKey else nil,
-		SfxKey = if scrollDef.Presentation ~= nil then scrollDef.Presentation.SfxKey else nil,
+	local presentation: CombatTypes.PresentationKeys = if scrollDef.Presentation ~= nil
+		then {
+			AnimKey = scrollDef.Presentation.AnimKey,
+			VfxKey = scrollDef.Presentation.VfxKey,
+			SfxKey = scrollDef.Presentation.SfxKey,
+		}
+		else {
+			AnimKey = "Scroll_Cast",
+			VfxKey = "Scroll_Burst",
+			SfxKey = "Scroll_Cast",
+		}
+
+	local api = Services:GetCombatAPI()
+	local ctxMeta: CombatTypes.AbilityContextMeta = {
+		SourceId = scrollId,
+		ActionKind = "Scroll",
+		Element = resolveScrollDamageType(scrollDef.Element),
+		PowerMult = powerMult,
+		TargetPosition = targetPos,
+		Presentation = presentation,
+		Tags = { ScrollCast = true },
 	}
+	local createCtxFn = api.CreateContext
+	local abilityCtx: CombatTypes.AbilityContext = if createCtxFn ~= nil
+		then createCtxFn(api, entity, ctxMeta)
+		else AbilityContext.new(entity, api, ctxMeta)
 
 	local ctx: CombatTypes.ScrollCastContext = {
 		Caster = entity,
@@ -509,27 +575,25 @@ function ScrollService:CastScroll(
 		ScrollTier = tier,
 		SlotIndex = slot,
 		ManaCost = scrollDef.ManaCost,
-		Cooldown = effectiveCooldown,
+		Cooldown = scrollDef.Cooldown,
 		PowerMult = powerMult,
 		TargetPosition = targetPos,
+		Ctx = abilityCtx,
 		Cancelled = false,
 		Presentation = presentation,
 		Tags = {},
 	}
 
-	-- Phase 1: ModifyScrollCast (e.g. AetherSpellcaster 1.4x non-native Mana cost)
+	-- Phase 1: ModifyScrollCast (e.g. AetherSpellcaster 1.4x non-native Mana cost or Cooldown tweaks)
 	entity.Bus.ModifyScrollCast:Run(ctx)
 
 	if ctx.Cancelled then
 		return false, "Cancelled", ctx
 	end
 
-	local cooldownKey = SCROLL_COOLDOWN_PREFIX .. scrollId
-	if (entity.Cooldowns[cooldownKey] or 0) > currentTime then
-		return false, "OnCooldown", ctx
-	end
+	abilityCtx.PowerMult = ctx.PowerMult
+	abilityCtx.TargetPosition = ctx.TargetPosition
 
-	local api = Services:GetCombatAPI()
 	local manaCost = math.max(0, ctx.ManaCost)
 	if manaCost > 0 then
 		local spent = api:SpendMana(entity, manaCost)
@@ -538,14 +602,46 @@ function ScrollService:CastScroll(
 		end
 	end
 
-	-- Absolute os.clock() expiration timestamp per Cooldown Timestamp Contract
-	entity.LastCombatTime = currentTime
-	if ctx.Cooldown > 0 then
-		entity.Cooldowns[cooldownKey] = currentTime + ctx.Cooldown
+	-- Apply CDR after ModifyScrollCast and store absolute os.clock() expiration timestamp.
+	local cdr = math.clamp(entity.CooldownReduction, 0, 0.80)
+	local effectiveCooldown = math.max(0, ctx.Cooldown * (1 - cdr))
+	ctx.Cooldown = effectiveCooldown
+	if effectiveCooldown > 0 then
+		entity.Cooldowns[cooldownKey] = currentTime + effectiveCooldown
 	end
+
+	ManaService:MarkInCombat(entity, currentTime)
+	entity.CombatState = "Casting"
 
 	if scrollDef.OnCast ~= nil then
 		scrollDef.OnCast(ctx, api)
+	end
+
+	-- Auto-emit declarative VfxCue when present (unless OnCast already emitted its own cue).
+	if scrollDef.VfxCue ~= nil and ctx.Tags["VfxCueEmitted"] ~= true then
+		local cue = scrollDef.VfxCue
+		local cuePos: Vector3 = if cue.Anchor == "Caster"
+			then MotionService:GetCFrame(entity).Position
+			else (ctx.TargetPosition or MotionService:GetCFrame(entity).Position)
+		if cue.Offset ~= nil then
+			cuePos += cue.Offset
+		end
+		abilityCtx:EmitCue(cue.CueType, {
+			Position = cuePos,
+			Radius = cue.Radius,
+			Duration = cue.Duration,
+			Width = cue.Width,
+			Color = cue.Color,
+			Element = cue.Element or scrollDef.Element,
+			Ring = cue.Ring,
+			RingRadius = cue.RingRadius,
+			RingColor = cue.RingColor,
+			RingElement = cue.RingElement,
+			ScrollId = scrollId,
+			VfxKey = ctx.Presentation.VfxKey,
+			SfxKey = cue.SfxKey,
+		})
+		ctx.Tags["VfxCueEmitted"] = true
 	end
 
 	-- Phase 2: OnScrollCast notification
@@ -557,12 +653,16 @@ function ScrollService:CastScroll(
 		SlotIndex = slot,
 		Tier = tier,
 		ManaCost = manaCost,
-		Cooldown = ctx.Cooldown,
+		Cooldown = effectiveCooldown,
 		TargetPosition = ctx.TargetPosition,
 		AnimKey = ctx.Presentation.AnimKey,
 		VfxKey = ctx.Presentation.VfxKey,
 		SfxKey = ctx.Presentation.SfxKey,
 	})
+
+	if entity.CombatState == "Casting" then
+		entity.CombatState = "Idle"
+	end
 
 	return true, nil, ctx
 end
@@ -581,6 +681,7 @@ end
 
 function ScrollService:Reset(): ()
 	_burnModSeq = 0
+	_clockOverride = nil
 end
 
 return ScrollService

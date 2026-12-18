@@ -12,6 +12,7 @@ local CombatTypes = require(ReplicatedStorage.Shared.Types.CombatTypes)
 local PresentationBus = require(ServerScriptService.Shared.PresentationBus)
 
 local ManaService = require(script.Parent.ManaService)
+local StatusEffectService = require(script.Parent.StatusEffectService)
 
 export type ParryPhase = "None" | "Windup" | "Active" | "Recovery"
 
@@ -353,6 +354,9 @@ function DefenseService:IsInvulnerable(entity: CombatTypes.Entity, now: number?)
 	if entity.Tags["Invulnerable"] == true then
 		return true
 	end
+	if StatusEffectService:HasStatus(entity, "Invulnerable", currentTime) then
+		return true
+	end
 	local state = _stateByEntityId[entity.Id]
 	if state == nil then
 		return false
@@ -365,12 +369,25 @@ function DefenseService:IsStaggered(entity: CombatTypes.Entity, now: number?): b
 	return entity.CombatState == "Staggered"
 end
 
-function DefenseService:CanPerformAction(entity: CombatTypes.Entity, now: number?): (boolean, string?)
+function DefenseService:CanPerformAction(
+	entity: CombatTypes.Entity,
+	now: number?,
+	actionKind: string?
+): (boolean, string?)
 	local currentTime = getNow(now)
 	DefenseService:AdvanceState(entity, currentTime)
 
 	if entity.CombatState == "Dead" or entity.HP <= 0 then
 		return false, "Dead"
+	end
+	if StatusEffectService:IsControlLocked(entity, currentTime) then
+		return false, if StatusEffectService:HasStatus(entity, "Suspend", currentTime) then "Suspended" else "Stunned"
+	end
+	if
+		(actionKind == "Scroll" or actionKind == "M2")
+		and StatusEffectService:HasStatus(entity, "Silence", currentTime)
+	then
+		return false, "Silenced"
 	end
 	if entity.CombatState == "Staggered" then
 		return false, "Staggered"
@@ -402,6 +419,10 @@ function DefenseService:ApplyPoiseDamage(
 	end
 
 	local currentTime = getNow(now)
+	if StatusEffectService:HasStatus(target, "HyperArmor", currentTime) then
+		return false
+	end
+
 	local prevPoise = target.Poise
 	target.Poise = math.max(0, prevPoise - poiseDamage)
 
@@ -437,6 +458,11 @@ function DefenseService:TryDash(
 
 	if entity.CombatState == "Dead" or entity.HP <= 0 then
 		return false, nil, "Dead"
+	end
+	if StatusEffectService:IsControlLocked(entity, currentTime) then
+		return false,
+			nil,
+			if StatusEffectService:HasStatus(entity, "Suspend", currentTime) then "Suspended" else "Stunned"
 	end
 	if entity.CombatState == "Staggered" then
 		return false, nil, "Staggered"

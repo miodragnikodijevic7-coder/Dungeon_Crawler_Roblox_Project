@@ -33,19 +33,7 @@ export type MeleeWindowRequest = {
 	OnComplete: ((cancelled: boolean) -> ())?,
 }
 
-export type ProjectileLaunchRequest = {
-	Source: CombatTypes.Entity,
-	Spec: CombatTypes.HitboxSpec,
-	Origin: CFrame?,
-	TargetPosition: Vector3?,
-	WindupSeconds: number?,
-	ProjectileId: string?,
-	VfxKey: string?,
-	SfxKey: string?,
-	OnLaunch: (() -> ())?,
-	OnTargetHit: (target: CombatTypes.Entity, hitPosition: Vector3) -> (),
-	OnComplete: ((cancelled: boolean) -> ())?,
-}
+export type ProjectileLaunchRequest = CombatTypes.ProjectileLaunchRequest
 
 export type LiveAdapter = {
 	ExecuteMeleeWindow: (self: LiveAdapter, request: MeleeWindowRequest) -> boolean,
@@ -192,7 +180,7 @@ function HitboxService:Query(
 	end)
 
 	local limit = if spec.MaxTargets ~= nil then math.min(spec.MaxTargets, #candidates) else #candidates
-	local results: { CombatTypes.Entity } = table.create(limit)
+	local results: { CombatTypes.Entity } = {}
 	for index = 1, limit do
 		results[index] = candidates[index].Entity
 	end

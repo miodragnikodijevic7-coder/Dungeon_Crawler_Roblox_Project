@@ -8,6 +8,7 @@
 local ContentProvider = game:GetService("ContentProvider")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 
 local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
@@ -20,12 +21,27 @@ type CachedAnimatorState = {
 	ActiveCombatTrack: AnimationTrack?,
 }
 
+type ProceduralWobble = {
+	EntityId: string,
+	Model: Model,
+	PrimaryPart: BasePart?,
+	Motor: Motor6D?,
+	StartTime: number,
+	Duration: number,
+	AmplitudeRad: number,
+	FrequencyHz: number,
+	IsThrash: boolean,
+	LastTilt: CFrame,
+}
+
 local _running = false
 local _presentationConn: RBXScriptConnection? = nil
 local _stateSyncConn: RBXScriptConnection? = nil
 local _charAddedConn: RBXScriptConnection? = nil
+local _renderConn: RBXScriptConnection? = nil
 
 local _animatorCache: { [Animator]: CachedAnimatorState } = {}
+local _activeWobblesByEntityId: { [string]: ProceduralWobble } = {}
 local _defaultAnimateIds: { [Animation]: string } = {}
 local _localEntityId: string? = nil
 local _localWeaponId: string? = nil
@@ -75,16 +91,129 @@ end
 
 local function getOrCreateAnimator(model: Model): Animator?
 	local humanoid = model:FindFirstChildOfClass("Humanoid")
-	if humanoid == nil then
-		return nil
+	if humanoid ~= nil then
+		local animator = humanoid:FindFirstChildOfClass("Animator")
+		if animator == nil then
+			local created = Instance.new("Animator")
+			created.Parent = humanoid
+			animator = created
+		end
+		return animator
 	end
-	local animator = humanoid:FindFirstChildOfClass("Animator")
-	if animator == nil then
-		local created = Instance.new("Animator")
-		created.Parent = humanoid
-		animator = created
+
+	local animController = model:FindFirstChildOfClass("AnimationController")
+	if animController ~= nil then
+		local animator = animController:FindFirstChildOfClass("Animator")
+		if animator == nil then
+			local created = Instance.new("Animator")
+			created.Parent = animController
+			animator = created
+		end
+		return animator
 	end
-	return animator
+
+	return nil
+end
+
+local function findProceduralMotor(model: Model): Motor6D?
+	for _, jointName in ipairs({ "Waist", "Root", "RootJoint" }) do
+		local found = model:FindFirstChild(jointName, true)
+		if found ~= nil and found:IsA("Motor6D") then
+			return found
+		end
+	end
+	return nil
+end
+
+local function clearWobbleForEntity(entityId: string): ()
+	local wobble = _activeWobblesByEntityId[entityId]
+	if wobble == nil then
+		return
+	end
+	_activeWobblesByEntityId[entityId] = nil
+
+	if wobble.Motor == nil and wobble.PrimaryPart ~= nil and wobble.PrimaryPart.Parent ~= nil and wobble.LastTilt ~= CFrame.identity then
+		wobble.PrimaryPart.CFrame = wobble.PrimaryPart.CFrame * wobble.LastTilt:Inverse()
+		wobble.LastTilt = CFrame.identity
+	end
+end
+
+local function startProceduralWobble(
+	entityId: string,
+	model: Model,
+	animKey: string,
+	duration: number?
+): ()
+	clearWobbleForEntity(entityId)
+
+	local lowerKey = string.lower(animKey)
+	local isThrash = string.find(lowerKey, "thrash", 1, true) ~= nil
+		or string.find(lowerKey, "suspend", 1, true) ~= nil
+		or string.find(lowerKey, "lift", 1, true) ~= nil
+		or string.find(lowerKey, "flail", 1, true) ~= nil
+		or string.find(lowerKey, "stun", 1, true) ~= nil
+
+	local isStagger = string.find(lowerKey, "stagger", 1, true) ~= nil
+		or string.find(lowerKey, "hit", 1, true) ~= nil
+		or string.find(lowerKey, "recoil", 1, true) ~= nil
+
+	local motor = if model:FindFirstChildOfClass("Humanoid") ~= nil then findProceduralMotor(model) else nil
+	local primary = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+	local primaryPart = if primary ~= nil and primary:IsA("BasePart") then primary else nil
+	if motor == nil and (primaryPart == nil or not primaryPart.Anchored) then
+		return
+	end
+
+	local resolvedDuration = math.clamp(duration or (if isThrash then 0.65 else 0.32), 0.12, 3.0)
+	local amplitudeRad = if isThrash then math.rad(16) elseif isStagger then math.rad(13) else math.rad(9)
+	local frequencyHz = if isThrash then 9.5 elseif isStagger then 7.5 else 6.0
+
+	_activeWobblesByEntityId[entityId] = {
+		EntityId = entityId,
+		Model = model,
+		PrimaryPart = primaryPart,
+		Motor = motor,
+		StartTime = os.clock(),
+		Duration = resolvedDuration,
+		AmplitudeRad = amplitudeRad,
+		FrequencyHz = frequencyHz,
+		IsThrash = isThrash,
+		LastTilt = CFrame.identity,
+	}
+end
+
+local function stepProceduralWobbles(_dt: number): ()
+	if next(_activeWobblesByEntityId) == nil then
+		return
+	end
+
+	local now = os.clock()
+	for entityId, wobble in pairs(table.clone(_activeWobblesByEntityId)) do
+		local elapsed = now - wobble.StartTime
+		if wobble.Model.Parent == nil or elapsed >= wobble.Duration then
+			clearWobbleForEntity(entityId)
+			continue
+		end
+
+		local progress = math.clamp(elapsed / wobble.Duration, 0, 1)
+		local envelope = if wobble.IsThrash
+			then math.sin(progress * math.pi)
+			else ((1 - progress) * (1 - progress))
+		local phase = elapsed * wobble.FrequencyHz * math.pi * 2
+		local roll = math.sin(phase) * wobble.AmplitudeRad * envelope
+		local pitch = math.cos(phase * 0.7) * (wobble.AmplitudeRad * 0.55) * envelope
+		local yaw = if wobble.IsThrash then math.sin(phase * 0.5) * (wobble.AmplitudeRad * 0.45) * envelope else 0
+		local tilt = CFrame.Angles(pitch, yaw, roll)
+
+		if wobble.Motor ~= nil and wobble.Motor.Parent ~= nil then
+			wobble.Motor.Transform = wobble.Motor.Transform * tilt
+		elseif wobble.PrimaryPart ~= nil and wobble.PrimaryPart.Parent ~= nil and wobble.PrimaryPart.Anchored then
+			wobble.PrimaryPart.CFrame = wobble.PrimaryPart.CFrame * wobble.LastTilt:Inverse() * tilt
+			wobble.LastTilt = tilt
+		else
+			clearWobbleForEntity(entityId)
+		end
+	end
 end
 
 local function getAnimatorState(animator: Animator): CachedAnimatorState
@@ -146,21 +275,28 @@ local function playCombatAnim(
 	entityId: string,
 	animKey: string,
 	totalSeconds: number?,
-	attackSpeed: number?
+	attackSpeed: number?,
+	allowFallbackWobble: boolean?,
+	loopedOverride: boolean?
 ): ()
-	local entry = AnimationRegistry:GetCombatTrack(animKey)
-	if entry == nil or entry.AnimationId == "" then
-		-- Safe silent skip when AnimationId placeholder is "".
-		return
-	end
-
 	local model = findEntityModelById(entityId)
 	if model == nil then
 		return
 	end
 
+	local entry = AnimationRegistry:GetCombatTrack(animKey)
+	if entry == nil or entry.AnimationId == "" then
+		if allowFallbackWobble == true then
+			startProceduralWobble(entityId, model, animKey, totalSeconds)
+		end
+		return
+	end
+
 	local animator = getOrCreateAnimator(model)
 	if animator == nil then
+		if allowFallbackWobble == true then
+			startProceduralWobble(entityId, model, animKey, totalSeconds)
+		end
 		return
 	end
 
@@ -177,14 +313,21 @@ local function playCombatAnim(
 		animObj:Destroy()
 
 		if not ok or loaded == nil then
+			if allowFallbackWobble == true then
+				startProceduralWobble(entityId, model, animKey, totalSeconds)
+			end
 			return
 		end
 		loaded.Priority = entry.Priority
-		if entry.Looped ~= nil then
+		if loopedOverride ~= nil then
+			loaded.Looped = loopedOverride
+		elseif entry.Looped ~= nil then
 			loaded.Looped = entry.Looped
 		end
 		state.Tracks[animKey] = loaded
 		track = loaded
+	elseif loopedOverride ~= nil then
+		track.Looped = loopedOverride
 	end
 
 	if state.ActiveCombatTrack ~= nil and state.ActiveCombatTrack ~= track and state.ActiveCombatTrack.IsPlaying then
@@ -219,6 +362,10 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 				applyLocomotionForCharacter(model, weaponStr)
 			end
 		end
+	elseif eventType == "ArenaLoaded" then
+		for entityId in pairs(table.clone(_activeWobblesByEntityId)) do
+			clearWobbleForEntity(entityId)
+		end
 	end
 
 	local animKey = payload["AnimKey"]
@@ -226,7 +373,12 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 		return
 	end
 
-	local entityId = payload["EntityId"] or payload["TargetId"] or payload["DefenderId"] or payload["VictimId"]
+	local entityId: unknown
+	if eventType == "PlayAnim" then
+		entityId = payload["TargetId"] or payload["EntityId"] or payload["VictimId"]
+	else
+		entityId = payload["EntityId"] or payload["TargetId"] or payload["DefenderId"] or payload["VictimId"]
+	end
 	if typeof(entityId) ~= "string" or entityId == "" then
 		return
 	end
@@ -234,13 +386,17 @@ local function handlePresentationEvent(eventType: unknown, rawPayload: unknown):
 	local windup = if typeof(payload["WindupSeconds"]) == "number" then payload["WindupSeconds"] :: number else nil
 	local active = if typeof(payload["ActiveSeconds"]) == "number" then payload["ActiveSeconds"] :: number else nil
 	local recovery = if typeof(payload["RecoverySeconds"]) == "number" then payload["RecoverySeconds"] :: number else nil
+	local explicitDuration = if typeof(payload["Duration"]) == "number" then payload["Duration"] :: number else nil
 	local totalSeconds = if typeof(payload["TotalSeconds"]) == "number"
 		then payload["TotalSeconds"] :: number
+		elseif explicitDuration ~= nil then explicitDuration
 		elseif windup ~= nil and active ~= nil and recovery ~= nil then (windup + active + recovery)
 		else nil
 	local attackSpeed = if typeof(payload["AttackSpeed"]) == "number" then payload["AttackSpeed"] :: number else nil
+	local loopedOverride = if typeof(payload["Looped"]) == "boolean" then payload["Looped"] :: boolean else nil
+	local allowFallback = eventType == "PlayAnim" and payload["FallbackWobble"] ~= false
 
-	playCombatAnim(entityId, animKey, totalSeconds, attackSpeed)
+	playCombatAnim(entityId, animKey, totalSeconds, attackSpeed, allowFallback, loopedOverride)
 end
 
 local function handleStateSync(rawSync: unknown): ()
@@ -283,6 +439,7 @@ function AnimationRouter:Start(): ()
 	local gameRemotes = Remotes.GetGameRemotes()
 	_presentationConn = gameRemotes.PresentationEvent.OnClientEvent:Connect(handlePresentationEvent)
 	_stateSyncConn = gameRemotes.RunStateSync.OnClientEvent:Connect(handleStateSync)
+	_renderConn = RunService.RenderStepped:Connect(stepProceduralWobbles)
 
 	local localPlayer = Players.LocalPlayer
 	if localPlayer ~= nil then
@@ -314,6 +471,13 @@ function AnimationRouter:Stop(): ()
 	if _charAddedConn ~= nil then
 		_charAddedConn:Disconnect()
 		_charAddedConn = nil
+	end
+	if _renderConn ~= nil then
+		_renderConn:Disconnect()
+		_renderConn = nil
+	end
+	for entityId in pairs(table.clone(_activeWobblesByEntityId)) do
+		clearWobbleForEntity(entityId)
 	end
 	table.clear(_animatorCache)
 	table.clear(_defaultAnimateIds)

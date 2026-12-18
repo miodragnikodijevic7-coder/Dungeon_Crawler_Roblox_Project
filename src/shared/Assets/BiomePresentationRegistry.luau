@@ -36,10 +36,13 @@ export type RoomDimensionsMap = {
 	Boss: RoomDimensions,
 }
 
+export type CameraPresetId = "SteepIso25D" | "Side25D"
+
 export type CameraDefaults = {
 	OffsetZ: number,
 	HeightY: number,
 	LookAheadX: number,
+	LookAheadZ: number,
 	Fov: number,
 	PitchLookOffsetY: number,
 }
@@ -81,12 +84,38 @@ export type BiomePresentationDef = {
 	ArenaPools: ArenaPoolMap,
 	RoomDimensions: RoomDimensionsMap,
 	CameraDefaults: CameraDefaults,
+	Side25DCameraDefaults: CameraDefaults?,
 	Atmosphere: AtmospherePreset,
 	Palette: GrayboxPalette,
 }
 
 local DEFAULT_ACT_ID = "Default"
 local ACT2_DUNGEON_ID = "Act2_Dungeon"
+local DEFAULT_CAMERA_PRESET: CameraPresetId = "SteepIso25D"
+local SIDE_25D_CAMERA_PRESET: CameraPresetId = "Side25D"
+
+local DEFAULT_STEEP_ISO_CAMERA: CameraDefaults = {
+	OffsetZ = 28,
+	HeightY = 34,
+	LookAheadX = 3.0,
+	LookAheadZ = 2.2,
+	Fov = 46,
+	PitchLookOffsetY = 1.5,
+}
+
+local DEFAULT_SIDE_25D_CAMERA: CameraDefaults = {
+	OffsetZ = 34,
+	HeightY = 15.5,
+	LookAheadX = 4.5,
+	LookAheadZ = 0.8,
+	Fov = 54,
+	PitchLookOffsetY = 2.0,
+}
+
+local CAMERA_PRESETS: { [CameraPresetId]: CameraDefaults } = {
+	SteepIso25D = DEFAULT_STEEP_ISO_CAMERA,
+	Side25D = DEFAULT_SIDE_25D_CAMERA,
+}
 
 local VALID_NODE_TYPES: { [string]: ArenaNodeType } = {
 	Start = "Start",
@@ -141,18 +170,28 @@ local ACT1_FOREST_BIOME: BiomePresentationDef = {
 		Boss = { "Forest_Boss_CanopySanctum" },
 	},
 	RoomDimensions = {
-		Start = makeDims(76, 28, { 0, 4.8 }, 8, 5),
-		Combat = makeDims(88, 30, { 0, 4.8 }, 10, 5),
-		Elite = makeDims(96, 32, { 0, 4.8, 5.4 }, 11, 5),
-		Event = makeDims(68, 26, { 0 }, 7, 5),
-		Puzzle = makeDims(74, 28, { 0 }, 8, 5),
-		Campfire = makeDims(64, 26, { 0 }, 7, 5),
-		Boss = makeDims(114, 36, { 0, 5.0 }, 12, 6),
+		Start = makeDims(56, 40, { 0, 4.8 }, 24, 4),
+		Combat = makeDims(72, 52, { 0, 4.8 }, 34, 5),
+		Elite = makeDims(82, 58, { 0, 4.8, 5.4 }, 38, 5),
+		Event = makeDims(58, 44, { 0 }, 24, 4),
+		Puzzle = makeDims(58, 44, { 0 }, 24, 4),
+		Campfire = makeDims(58, 44, { 0 }, 24, 4),
+		Boss = makeDims(82, 58, { 0, 5.0 }, 40, 5),
 	},
+	-- Steep Isometric 2.5D (~49.3° downward pitch from +Z looking toward -Z; 1:1 WASD screen axes).
 	CameraDefaults = {
+		OffsetZ = 28,
+		HeightY = 34,
+		LookAheadX = 3.0,
+		LookAheadZ = 2.2,
+		Fov = 46,
+		PitchLookOffsetY = 1.5,
+	},
+	Side25DCameraDefaults = {
 		OffsetZ = 34,
 		HeightY = 15.5,
 		LookAheadX = 4.5,
+		LookAheadZ = 0.8,
 		Fov = 54,
 		PitchLookOffsetY = 2.0,
 	},
@@ -214,18 +253,28 @@ local ACT2_DUNGEON_BIOME: BiomePresentationDef = {
 		Boss = { "Dungeon_Boss_SovereignCatacomb" },
 	},
 	RoomDimensions = {
-		Start = makeDims(72, 26, { 0, 5.0 }, 7, 5),
-		Combat = makeDims(84, 28, { 0, 5.2 }, 9, 5),
-		Elite = makeDims(94, 30, { 0, 5.0, 5.8 }, 10, 5),
-		Event = makeDims(66, 24, { 0 }, 7, 5),
-		Puzzle = makeDims(72, 26, { 0 }, 8, 5),
-		Campfire = makeDims(62, 24, { 0 }, 6, 5),
-		Boss = makeDims(110, 34, { 0, 5.2 }, 11, 6),
+		Start = makeDims(54, 38, { 0, 5.0 }, 22, 4),
+		Combat = makeDims(68, 48, { 0, 5.2 }, 30, 5),
+		Elite = makeDims(78, 54, { 0, 5.0, 5.8 }, 34, 5),
+		Event = makeDims(56, 42, { 0 }, 22, 4),
+		Puzzle = makeDims(56, 42, { 0 }, 22, 4),
+		Campfire = makeDims(56, 42, { 0 }, 22, 4),
+		Boss = makeDims(80, 56, { 0, 5.2 }, 36, 5),
 	},
+	-- Steep Isometric 2.5D (~49.7° downward pitch, slightly tighter crypt framing).
 	CameraDefaults = {
+		OffsetZ = 26,
+		HeightY = 32,
+		LookAheadX = 2.8,
+		LookAheadZ = 2.0,
+		Fov = 45,
+		PitchLookOffsetY = 1.4,
+	},
+	Side25DCameraDefaults = {
 		OffsetZ = 31,
 		HeightY = 14.5,
 		LookAheadX = 4.0,
+		LookAheadZ = 0.8,
 		Fov = 52,
 		PitchLookOffsetY = 1.8,
 	},
@@ -277,18 +326,27 @@ local DEFAULT_BIOME: BiomePresentationDef = {
 		Boss = { "Default_Boss_Sanctum" },
 	},
 	RoomDimensions = {
-		Start = makeDims(76, 28, { 0, 4.8 }, 8, 5),
-		Combat = makeDims(88, 30, { 0, 4.8 }, 10, 5),
-		Elite = makeDims(96, 32, { 0, 4.8, 5.4 }, 11, 5),
-		Event = makeDims(68, 26, { 0 }, 7, 5),
-		Puzzle = makeDims(74, 28, { 0 }, 8, 5),
-		Campfire = makeDims(64, 26, { 0 }, 7, 5),
-		Boss = makeDims(112, 36, { 0, 5.0 }, 12, 6),
+		Start = makeDims(56, 40, { 0, 4.8 }, 24, 4),
+		Combat = makeDims(72, 52, { 0, 4.8 }, 34, 5),
+		Elite = makeDims(82, 58, { 0, 4.8, 5.4 }, 38, 5),
+		Event = makeDims(58, 44, { 0 }, 24, 4),
+		Puzzle = makeDims(58, 44, { 0 }, 24, 4),
+		Campfire = makeDims(58, 44, { 0 }, 24, 4),
+		Boss = makeDims(82, 58, { 0, 5.0 }, 40, 5),
 	},
 	CameraDefaults = {
+		OffsetZ = 28,
+		HeightY = 34,
+		LookAheadX = 3.0,
+		LookAheadZ = 2.2,
+		Fov = 46,
+		PitchLookOffsetY = 1.5,
+	},
+	Side25DCameraDefaults = {
 		OffsetZ = 33,
 		HeightY = 15.0,
 		LookAheadX = 4.5,
+		LookAheadZ = 0.8,
 		Fov = 54,
 		PitchLookOffsetY = 2.0,
 	},
@@ -390,6 +448,9 @@ local BiomePresentationRegistry = {}
 
 BiomePresentationRegistry.DefaultActId = DEFAULT_ACT_ID
 BiomePresentationRegistry.Act2DungeonId = ACT2_DUNGEON_ID
+BiomePresentationRegistry.DefaultCameraPreset = DEFAULT_CAMERA_PRESET
+BiomePresentationRegistry.Side25DCameraPreset = SIDE_25D_CAMERA_PRESET
+BiomePresentationRegistry.CameraPresets = CAMERA_PRESETS
 
 function BiomePresentationRegistry:RegisterBiome(actId: string, def: BiomePresentationDef): ()
 	assert(typeof(actId) == "string" and actId ~= "", "RegisterBiome requires a non-empty actId")
@@ -463,9 +524,24 @@ function BiomePresentationRegistry:GetRoomDimensions(
 	return lookupRoomDimensions(biome.RoomDimensions, normalizeNodeType(nodeType))
 end
 
-function BiomePresentationRegistry:GetCameraDefaults(actId: string?, actIndex: number?): CameraDefaults
+function BiomePresentationRegistry:GetCameraDefaults(
+	actId: string?,
+	actIndex: number?,
+	presetId: CameraPresetId?
+): CameraDefaults
 	local biome = BiomePresentationRegistry:GetBiome(actId, actIndex)
+	if presetId == SIDE_25D_CAMERA_PRESET then
+		return biome.Side25DCameraDefaults or DEFAULT_SIDE_25D_CAMERA
+	end
 	return biome.CameraDefaults
+end
+
+function BiomePresentationRegistry:GetCameraPreset(
+	presetId: CameraPresetId,
+	actId: string?,
+	actIndex: number?
+): CameraDefaults
+	return BiomePresentationRegistry:GetCameraDefaults(actId, actIndex, presetId)
 end
 
 function BiomePresentationRegistry:GetAtmosphere(actId: string?, actIndex: number?): AtmospherePreset

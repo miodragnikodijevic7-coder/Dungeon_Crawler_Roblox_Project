@@ -115,6 +115,238 @@ export type HitboxSpec = {
 	IncludeAllies: boolean?,
 }
 
+export type ProjectileLaunchRequest = {
+	Source: Entity,
+	Spec: HitboxSpec,
+	Origin: CFrame?,
+	TargetPosition: Vector3?,
+	WindupSeconds: number?,
+	ProjectileId: string?,
+	VfxKey: string?,
+	SfxKey: string?,
+	OnLaunch: (() -> ())?,
+	OnTargetHit: (target: Entity, hitPosition: Vector3) -> (),
+	OnComplete: ((cancelled: boolean) -> ())?,
+}
+
+export type StatusEffectId =
+	"Stun"
+	| "Root"
+	| "Silence"
+	| "Suspend"
+	| "Slow"
+	| "Burn"
+	| "Poison"
+	| "HyperArmor"
+	| "Invulnerable"
+
+export type StatusEffectOpts = {
+	Source: Entity?,
+	SourceEntityId: string?,
+	SourceId: string?,
+	Stacks: number?,
+	MaxStacks: number?,
+	RefreshDuration: boolean?,
+	SlowPercent: number?,
+	SpeedMult: number?,
+	TickInterval: number?,
+	TickDamage: number?,
+	Element: DamageType?,
+	Presentation: PresentationKeys?,
+	Tags: { [string]: boolean }?,
+}
+
+export type VfxCueType = "Burst" | "Ring" | "Swap" | "Beam" | string
+
+export type VfxCueSpec = {
+	CueType: VfxCueType,
+	Radius: number?,
+	Duration: number?,
+	Width: number?,
+	Color: Color3?,
+	Element: string?,
+	Ring: boolean?,
+	RingRadius: number?,
+	RingColor: Color3?,
+	RingElement: string?,
+	Anchor: ("Caster" | "Target" | "ResolvedTarget")?,
+	Offset: Vector3?,
+	SfxKey: string?,
+}
+
+export type VfxCuePayload = {
+	CueType: VfxCueType?,
+	Position: Vector3?,
+	FromPos: Vector3?,
+	ToPos: Vector3?,
+	FromEntityId: string?,
+	ToEntityId: string?,
+	EntityId: string?,
+	EntityAId: string?,
+	EntityBId: string?,
+	SourceId: string?,
+	ScrollId: string?,
+	WeaponId: string?,
+	Radius: number?,
+	RingRadius: number?,
+	Width: number?,
+	Duration: number?,
+	Scale: number?,
+	Color: Color3?,
+	RingColor: Color3?,
+	Element: string?,
+	RingElement: string?,
+	Ring: boolean?,
+	Direction: Vector3?,
+	Offset: Vector3?,
+	Range: number?,
+	VfxKey: string?,
+	SfxKey: string?,
+}
+
+export type EntityQueryFilter = {
+	Team: ("Enemies" | "Allies" | "Any")?,
+	RequiredTags: { string }?,
+	ExcludedTags: { string }?,
+	Origin: Vector3?,
+	Direction: Vector3?,
+	Radius: number?,
+	ConeOrigin: CFrame?,
+	ConeAngleDeg: number?,
+	IncludeSelf: boolean?,
+	IncludeDead: boolean?,
+	SortBy: ("Closest" | "Furthest" | "LowestHpRatio")?,
+	MaxCount: number?,
+}
+
+export type ForwardTargetOpts = {
+	Origin: CFrame?,
+	Direction: Vector3?,
+	CorridorHalfWidth: number?,
+	ConeAngleDeg: number?,
+	IncludeAllies: boolean?,
+	RequiredTags: { string }?,
+	ExcludedTags: { string }?,
+	FallbackPosition: Vector3?,
+}
+
+export type AbilityDamageOpts = {
+	Amount: number?,
+	BaseDamage: number?,
+	AttackPowerScale: number?,
+	PowerMult: number?,
+	DamageType: DamageType?,
+	Element: DamageType?,
+	PoiseDamage: number?,
+	IsCritical: boolean?,
+	CanParry: boolean?,
+	IgnoreShield: boolean?,
+	ActionKind: string?,
+	SourceId: string?,
+	Presentation: PresentationKeys?,
+	Tags: { [string]: boolean }?,
+}
+
+export type SafeMoveOpts = {
+	AllowAirborne: boolean?,
+	PreserveRotation: boolean?,
+	ZeroVelocity: boolean?,
+	ClampToArena: boolean?,
+}
+
+export type SwapCueOpts = {
+	Color: Color3?,
+	Element: string?,
+	Duration: number?,
+	SfxKey: string?,
+}
+
+export type PlayAnimOpts = {
+	Duration: number?,
+	TotalSeconds: number?,
+	Speed: number?,
+	AttackSpeed: number?,
+	Looped: boolean?,
+	FallbackWobble: boolean?,
+}
+
+export type AbilityContextMeta = {
+	SourceId: string?,
+	ActionKind: string?,
+	Element: DamageType?,
+	PowerMult: number?,
+	TargetPosition: Vector3?,
+	EncounterId: string?,
+	Presentation: PresentationKeys?,
+	Tags: { [string]: boolean }?,
+}
+
+export type TimerHandle = {
+	Cancel: (self: TimerHandle) -> (),
+	IsActive: (self: TimerHandle) -> boolean,
+}
+
+export type AbilityContext = {
+	Source: Entity,
+	API: CombatAPI,
+	SourceId: string?,
+	ActionKind: string?,
+	Element: DamageType?,
+	PowerMult: number,
+	TargetPosition: Vector3?,
+	EncounterId: string?,
+	GetEntities: (self: AbilityContext, filter: EntityQueryFilter?) -> { Entity },
+	ResolveForwardTargetPosition: (
+		self: AbilityContext,
+		range: number,
+		opts: ForwardTargetOpts?
+	) -> (Vector3, Entity?),
+	DealDamage: (self: AbilityContext, target: Entity, opts: AbilityDamageOpts) -> DamageResult,
+	QueryHitbox: (self: AbilityContext, spec: HitboxSpec, origin: CFrame?) -> { Entity },
+	LaunchProjectile: (self: AbilityContext, request: ProjectileLaunchRequest) -> boolean,
+	ApplyStatus: (
+		self: AbilityContext,
+		target: Entity,
+		statusId: StatusEffectId,
+		duration: number,
+		opts: StatusEffectOpts?
+	) -> (boolean, string?),
+	GetCFrame: (self: AbilityContext, entity: Entity?) -> CFrame,
+	SafeMove: (
+		self: AbilityContext,
+		entity: Entity,
+		targetCFrame: CFrame,
+		opts: SafeMoveOpts?
+	) -> (boolean, CFrame),
+	Swap: (self: AbilityContext, entityA: Entity, entityB: Entity, cueOpts: SwapCueOpts?) -> boolean,
+	ApplyImpulse: (
+		self: AbilityContext,
+		entity: Entity,
+		velocityVector: Vector3,
+		durationSeconds: number?
+	) -> boolean,
+	Lift: (
+		self: AbilityContext,
+		entity: Entity,
+		heightOffset: number,
+		durationSeconds: number
+	) -> (boolean, string?),
+	ReleaseLift: (self: AbilityContext, entity: Entity, slamFloor: boolean?) -> boolean,
+	StepLunge: (
+		self: AbilityContext,
+		entity: Entity,
+		directionXZ: Vector3?,
+		speed: number?,
+		durationSeconds: number?
+	) -> boolean,
+	Delay: (self: AbilityContext, seconds: number, fn: () -> ()) -> TimerHandle,
+	Every: (self: AbilityContext, interval: number, duration: number, fn: () -> ()) -> TimerHandle,
+	PlayAnim: (self: AbilityContext, targetEntity: Entity, animKey: string, opts: PlayAnimOpts?) -> (),
+	EmitCue: (self: AbilityContext, cueType: VfxCueType, payload: VfxCuePayload) -> (),
+	PlaySfx: (self: AbilityContext, sfxKey: string, position: Vector3?, entityId: string?) -> (),
+	CancelTimers: (self: AbilityContext) -> (),
+}
+
 export type ComboStepDef = {
 	StepIndex: number,
 	DamageMult: number,
@@ -251,6 +483,7 @@ export type ScrollCastContext = {
 	Cooldown: number,
 	PowerMult: number,
 	TargetPosition: Vector3?,
+	Ctx: AbilityContext?,
 	Cancelled: boolean,
 	Presentation: PresentationKeys,
 	Tags: { [string]: boolean },
@@ -352,6 +585,8 @@ export type EventBus = {
 export type CombatAPI = {
 	ApplyDamage: (self: CombatAPI, packet: DamagePacket) -> DamageResult,
 	QueryHitbox: (self: CombatAPI, source: Entity, spec: HitboxSpec, origin: CFrame?) -> { Entity },
+	LaunchProjectile: ((self: CombatAPI, request: ProjectileLaunchRequest) -> boolean)?,
+	CreateContext: ((self: CombatAPI, source: Entity, meta: AbilityContextMeta?) -> AbilityContext)?,
 	SpendMana: (self: CombatAPI, entity: Entity, amount: number) -> boolean,
 	AddMana: (self: CombatAPI, entity: Entity, amount: number) -> number,
 	AddShield: (self: CombatAPI, entity: Entity, amount: number, duration: number?) -> number,

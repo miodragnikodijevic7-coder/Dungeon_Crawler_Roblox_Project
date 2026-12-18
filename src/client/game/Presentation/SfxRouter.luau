@@ -1,15 +1,23 @@
 --!strict
 
 -- Client SFX Router listening to Remotes.PresentationEvent.
--- Registry table maps every SfxKey to audio settings with safe silent fallback when SoundId == "".
+-- Registry table maps every SfxKey to audio settings with real SoundIds always taking priority.
+-- Includes clean category/element fallback resolution and an optional Studio-safe procedural
+-- placeholder synthesizer using Roblox's built-in Audio API (silently no-ops if unavailable).
 
 local ContentProvider = game:GetService("ContentProvider")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local SoundService = game:GetService("SoundService")
+local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
 
 local Remotes = require(ReplicatedStorage.Shared.Net.Remotes)
+
+local ENABLE_PROCEDURAL_PLACEHOLDER_SFX = true
+local MAX_CONCURRENT_SYNTH_VOICES = 6
+
+export type SfxCategory = "Swing" | "Hit" | "Crit" | "Parry" | "Dash" | "Cast" | "Impact" | "EnemyHit"
 
 export type SfxEntry = {
 	SoundId: string,
@@ -17,6 +25,14 @@ export type SfxEntry = {
 	PitchMin: number,
 	PitchMax: number,
 	Is2D: boolean?,
+}
+
+type SynthProfile = {
+	StartHz: number,
+	EndHz: number,
+	Duration: number,
+	Volume: number,
+	Waveform: string,
 }
 
 local function makeSfx(volume: number?, pitchMin: number?, pitchMax: number?, is2D: boolean?): SfxEntry
@@ -92,13 +108,61 @@ local SFX_REGISTRY: { [string]: SfxEntry } = {
 	UI_Unlock_Reconciled = makeSfx(0.60, 1.0, 1.0, true),
 }
 
+local CATEGORY_FALLBACKS: { [SfxCategory]: SfxEntry } = {
+	Swing = makeSfx(0.55, 0.94, 1.06),
+	Hit = makeSfx(0.65, 0.94, 1.06),
+	Crit = makeSfx(0.80, 0.92, 1.04),
+	Parry = makeSfx(0.82, 0.96, 1.06),
+	Dash = makeSfx(0.58, 0.95, 1.08),
+	Cast = makeSfx(0.65, 0.95, 1.06),
+	Impact = makeSfx(0.78, 0.88, 1.00),
+	EnemyHit = makeSfx(0.68, 0.90, 1.02),
+}
+
+local CATEGORY_SYNTH_PROFILES: { [string]: SynthProfile } = {
+	Swing = { StartHz = 320, EndHz = 150, Duration = 0.09, Volume = 0.14, Waveform = "Triangle" },
+	Hit = { StartHz = 220, EndHz = 95, Duration = 0.08, Volume = 0.18, Waveform = "Square" },
+	Crit = { StartHz = 520, EndHz = 180, Duration = 0.15, Volume = 0.24, Waveform = "Sawtooth" },
+	Parry = { StartHz = 940, EndHz = 620, Duration = 0.16, Volume = 0.24, Waveform = "Sine" },
+	Dash = { StartHz = 440, EndHz = 210, Duration = 0.10, Volume = 0.14, Waveform = "Sine" },
+	Cast = { StartHz = 360, EndHz = 640, Duration = 0.14, Volume = 0.18, Waveform = "Sine" },
+	Impact = { StartHz = 165, EndHz = 58, Duration = 0.18, Volume = 0.24, Waveform = "Sawtooth" },
+	EnemyHit = { StartHz = 195, EndHz = 82, Duration = 0.10, Volume = 0.18, Waveform = "Square" },
+}
+table.freeze(CATEGORY_SYNTH_PROFILES)
+
+local ELEMENT_PITCH_MULT: { [string]: number } = {
+	Fire = 0.94,
+	Water = 1.06,
+	Earth = 0.78,
+	Air = 1.18,
+	Spirit = 1.12,
+	Aether = 1.15,
+	Physical = 1.00,
+	True = 1.08,
+}
+table.freeze(ELEMENT_PITCH_MULT)
+
 local _running = false
 local _presentationConn: RBXScriptConnection? = nil
+local _synthOutput: AudioDeviceOutput? = nil
+local _synthContainer: Folder? = nil
+local _synthChecked = false
+local _synthAvailable = false
+local _activeSynthVoices = 0
 
 local function preloadRegisteredSounds(): ()
 	local instances: { Instance } = {}
 	local seen: { [string]: boolean } = {}
 	for _, entry in pairs(SFX_REGISTRY) do
+		if entry.SoundId ~= "" and not seen[entry.SoundId] then
+			seen[entry.SoundId] = true
+			local sound = Instance.new("Sound")
+			sound.SoundId = entry.SoundId
+			table.insert(instances, sound)
+		end
+	end
+	for _, entry in pairs(CATEGORY_FALLBACKS) do
 		if entry.SoundId ~= "" and not seen[entry.SoundId] then
 			seen[entry.SoundId] = true
 			local sound = Instance.new("Sound")
@@ -145,21 +209,288 @@ local function findEntityRootPart(entityId: string?): BasePart?
 	return nil
 end
 
-local function playSfx(sfxKey: string, entityId: string?, worldPosition: Vector3?): ()
-	local entry = SFX_REGISTRY[sfxKey]
-	if entry == nil or entry.SoundId == "" then
-		-- Safe silent fallback when SoundId == "".
+local function resolveElementFromHints(sfxKey: string, payload: { [string]: unknown }?): string?
+	if payload ~= nil then
+		local rawElem = payload["Element"] or payload["DamageType"]
+		if typeof(rawElem) == "string" and ELEMENT_PITCH_MULT[rawElem] ~= nil then
+			return rawElem
+		end
+	end
+	for elemName in pairs(ELEMENT_PITCH_MULT) do
+		if string.find(sfxKey, elemName, 1, true) ~= nil then
+			return elemName
+		end
+	end
+	if string.find(sfxKey, "Cinder", 1, true) ~= nil or string.find(sfxKey, "Ember", 1, true) ~= nil then
+		return "Fire"
+	elseif string.find(sfxKey, "Tidal", 1, true) ~= nil then
+		return "Water"
+	elseif string.find(sfxKey, "Bastion", 1, true) ~= nil or string.find(sfxKey, "Ward", 1, true) ~= nil then
+		return "Earth"
+	elseif string.find(sfxKey, "Gale", 1, true) ~= nil or string.find(sfxKey, "Blink", 1, true) ~= nil then
+		return "Air"
+	elseif string.find(sfxKey, "Glyph", 1, true) ~= nil then
+		return "Spirit"
+	elseif string.find(sfxKey, "Nova", 1, true) ~= nil or string.find(sfxKey, "Lance", 1, true) ~= nil or string.find(sfxKey, "Staff", 1, true) ~= nil then
+		return "Aether"
+	end
+	return nil
+end
+
+local function resolveCategory(sfxKey: string, eventType: string?, payload: { [string]: unknown }?): SfxCategory
+	local lowerKey = string.lower(sfxKey)
+	if payload ~= nil and payload["IsCritical"] == true then
+		return "Crit"
+	end
+	if string.find(lowerKey, "crit", 1, true) ~= nil or eventType == "WeaponCritical" then
+		return "Crit"
+	end
+	if string.find(lowerKey, "parry", 1, true) ~= nil or eventType == "ParrySuccess" or eventType == "ParryStart" or eventType == "ParryFail" then
+		return "Parry"
+	end
+	if
+		string.find(lowerKey, "dash", 1, true) ~= nil
+		or string.find(lowerKey, "blink", 1, true) ~= nil
+		or string.find(lowerKey, "dodge", 1, true) ~= nil
+		or string.find(lowerKey, "swap", 1, true) ~= nil
+		or eventType == "DashStart"
+		or eventType == "DamageDodged"
+	then
+		return "Dash"
+	end
+	if
+		string.find(lowerKey, "swing", 1, true) ~= nil
+		or string.find(lowerKey, "swipe", 1, true) ~= nil
+		or string.find(lowerKey, "lunge", 1, true) ~= nil
+		or string.find(lowerKey, "bolt", 1, true) ~= nil
+		or string.find(lowerKey, "draw", 1, true) ~= nil
+		or eventType == "WeaponM1"
+	then
+		return "Swing"
+	end
+	if
+		string.find(lowerKey, "blast", 1, true) ~= nil
+		or string.find(lowerKey, "impact", 1, true) ~= nil
+		or string.find(lowerKey, "shatter", 1, true) ~= nil
+		or string.find(lowerKey, "break", 1, true) ~= nil
+		or string.find(lowerKey, "detonate", 1, true) ~= nil
+		or string.find(lowerKey, "burst", 1, true) ~= nil
+		or string.find(lowerKey, "slam", 1, true) ~= nil
+		or string.find(lowerKey, "death", 1, true) ~= nil
+		or eventType == "ProjectileImpact"
+		or eventType == "PoiseBreak"
+		or eventType == "ShieldBreak"
+		or eventType == "EntityKilled"
+	then
+		return "Impact"
+	end
+	if
+		string.find(lowerKey, "monster", 1, true) ~= nil
+		or string.find(lowerKey, "enemy", 1, true) ~= nil
+		or string.find(lowerKey, "boss", 1, true) ~= nil
+	then
+		return "EnemyHit"
+	end
+	if
+		string.find(lowerKey, "cast", 1, true) ~= nil
+		or string.find(lowerKey, "scroll", 1, true) ~= nil
+		or string.find(lowerKey, "chime", 1, true) ~= nil
+		or string.find(lowerKey, "ward", 1, true) ~= nil
+		or string.find(lowerKey, "heal", 1, true) ~= nil
+		or string.find(lowerKey, "shield", 1, true) ~= nil
+		or eventType == "ScrollCast"
+		or eventType == "WeaponM2"
+	then
+		return "Cast"
+	end
+	if eventType == "DamageApplied" then
+		local targetId = if payload ~= nil then payload["TargetId"] else nil
+		if typeof(targetId) == "string" and string.sub(targetId, 1, 7) ~= "Player_" then
+			return "EnemyHit"
+		end
+		return "Hit"
+	end
+	return "Hit"
+end
+
+local function createDynamicInstance(className: string): Instance?
+	local ok, inst = pcall(function(): Instance
+		return (Instance.new :: (string) -> Instance)(className)
+	end)
+	if ok and typeof(inst) == "Instance" then
+		return inst
+	end
+	return nil
+end
+
+local function ensureProceduralSynthOutput(): (AudioDeviceOutput?, Folder?)
+	if not ENABLE_PROCEDURAL_PLACEHOLDER_SFX then
+		return nil, nil
+	end
+	if _synthChecked and not _synthAvailable then
+		return nil, nil
+	end
+	if _synthOutput ~= nil and _synthOutput.Parent ~= nil and _synthContainer ~= nil and _synthContainer.Parent ~= nil then
+		return _synthOutput, _synthContainer
+	end
+
+	_synthChecked = true
+	local probeOsc = createDynamicInstance("AudioOscillator")
+	if probeOsc == nil then
+		_synthAvailable = false
+		return nil, nil
+	end
+	probeOsc:Destroy()
+
+	local ok, createdOutput, createdContainer = pcall(function(): (AudioDeviceOutput, Folder)
+		local container = Instance.new("Folder")
+		container.Name = "CombatPlaceholderSynth"
+		container.Parent = SoundService
+
+		local output = Instance.new("AudioDeviceOutput")
+		output.Name = "PlaceholderOutput"
+		output.Parent = container
+		return output, container
+	end)
+
+	if not ok or createdOutput == nil or createdContainer == nil then
+		_synthAvailable = false
+		return nil, nil
+	end
+
+	_synthAvailable = true
+	_synthOutput = createdOutput
+	_synthContainer = createdContainer
+	return createdOutput, createdContainer
+end
+
+local function playProceduralPlaceholder(
+	category: SfxCategory,
+	element: string?,
+	volumeScale: number?
+): ()
+	if not ENABLE_PROCEDURAL_PLACEHOLDER_SFX then
+		return
+	end
+	if _activeSynthVoices >= MAX_CONCURRENT_SYNTH_VOICES then
 		return
 	end
 
-	local pitch = entry.PitchMin + math.random() * math.max(0, entry.PitchMax - entry.PitchMin)
+	local output, container = ensureProceduralSynthOutput()
+	if output == nil or container == nil then
+		return
+	end
+
+	local profile = CATEGORY_SYNTH_PROFILES[category] or CATEGORY_SYNTH_PROFILES["Hit"]
+	local elemMult = if element ~= nil then (ELEMENT_PITCH_MULT[element] or 1.0) else 1.0
+	local jitter = 0.96 + math.random() * 0.08
+	local startHz = math.clamp(profile.StartHz * elemMult * jitter, 40, 2400)
+	local endHz = math.clamp(profile.EndHz * elemMult * jitter, 35, 2400)
+	local peakVol = math.clamp(profile.Volume * (volumeScale or 1.0), 0.02, 0.35)
+	local duration = profile.Duration
+
+	local voiceOk = pcall(function()
+		local osc = createDynamicInstance("AudioOscillator")
+		if osc == nil then
+			return
+		end
+
+		local fader = Instance.new("AudioFader")
+		fader.Volume = peakVol
+		fader.Parent = container
+
+		osc.Parent = container
+		local oscProps = (osc :: unknown) :: { [string]: unknown }
+		pcall(function()
+			oscProps["Frequency"] = startHz
+		end)
+		pcall(function()
+			oscProps["Waveform"] = profile.Waveform
+		end)
+
+		local wireOscToFader = Instance.new("Wire")
+		wireOscToFader.SourceInstance = osc
+		wireOscToFader.TargetInstance = fader
+		wireOscToFader.Parent = fader
+
+		local wireFaderToOut = Instance.new("Wire")
+		wireFaderToOut.SourceInstance = fader
+		wireFaderToOut.TargetInstance = output
+		wireFaderToOut.Parent = fader
+
+		_activeSynthVoices += 1
+
+		pcall(function()
+			local freqTween = TweenService:Create(
+				osc,
+				TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+				{ Frequency = endHz }
+			)
+			freqTween:Play()
+		end)
+
+		local volTween = TweenService:Create(
+			fader,
+			TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+			{ Volume = 0 }
+		)
+		volTween:Play()
+
+		task.delay(duration + 0.03, function()
+			_activeSynthVoices = math.max(0, _activeSynthVoices - 1)
+			if wireFaderToOut.Parent ~= nil then
+				wireFaderToOut:Destroy()
+			end
+			if wireOscToFader.Parent ~= nil then
+				wireOscToFader:Destroy()
+			end
+			if fader.Parent ~= nil then
+				fader:Destroy()
+			end
+			if osc.Parent ~= nil then
+				osc:Destroy()
+			end
+		end)
+	end)
+
+	if not voiceOk then
+		_synthAvailable = false
+	end
+end
+
+local function playSfx(
+	sfxKey: string,
+	entityId: string?,
+	worldPosition: Vector3?,
+	eventType: string?,
+	payload: { [string]: unknown }?
+): ()
+	local entry = SFX_REGISTRY[sfxKey]
+	local resolvedEntry: SfxEntry? = if entry ~= nil and entry.SoundId ~= "" then entry else nil
+
+	local category = resolveCategory(sfxKey, eventType, payload)
+	if resolvedEntry == nil then
+		local catFallback = CATEGORY_FALLBACKS[category]
+		if catFallback ~= nil and catFallback.SoundId ~= "" then
+			resolvedEntry = catFallback
+		end
+	end
+
+	if resolvedEntry == nil then
+		local element = resolveElementFromHints(sfxKey, payload)
+		local volScale = if entry ~= nil then entry.Volume else nil
+		playProceduralPlaceholder(category, element, volScale)
+		return
+	end
+
+	local pitch = resolvedEntry.PitchMin + math.random() * math.max(0, resolvedEntry.PitchMax - resolvedEntry.PitchMin)
 	local sound = Instance.new("Sound")
 	sound.Name = "Sfx_" .. sfxKey
-	sound.SoundId = entry.SoundId
-	sound.Volume = entry.Volume
+	sound.SoundId = resolvedEntry.SoundId
+	sound.Volume = resolvedEntry.Volume
 	sound.PlaybackSpeed = pitch
 
-	if entry.Is2D == true then
+	if resolvedEntry.Is2D == true then
 		SoundService:PlayLocalSound(sound)
 		sound:Destroy()
 		return
@@ -201,7 +532,7 @@ local function playSfx(sfxKey: string, entityId: string?, worldPosition: Vector3
 	sound:Destroy()
 end
 
-local function handlePresentationEvent(_eventType: unknown, rawPayload: unknown): ()
+local function handlePresentationEvent(eventType: unknown, rawPayload: unknown): ()
 	if typeof(rawPayload) ~= "table" then
 		return
 	end
@@ -211,20 +542,27 @@ local function handlePresentationEvent(_eventType: unknown, rawPayload: unknown)
 		return
 	end
 
+	local eventTypeStr = if typeof(eventType) == "string" then eventType else nil
 	local rawEntityId = payload["EntityId"] or payload["TargetId"] or payload["DefenderId"] or payload["SourceId"]
 	local entityId = if typeof(rawEntityId) == "string" then rawEntityId else nil
 	local rawPos = payload["Position"] or payload["Origin"]
 	local worldPos = if typeof(rawPos) == "Vector3" then rawPos :: Vector3 else nil
 
-	playSfx(sfxKey, entityId, worldPos)
+	playSfx(sfxKey, entityId, worldPos, eventTypeStr, payload)
 end
 
 local SfxRouter = {}
 
 SfxRouter.Registry = SFX_REGISTRY
+SfxRouter.CategoryFallbacks = CATEGORY_FALLBACKS
+SfxRouter.ENABLE_PROCEDURAL_PLACEHOLDER_SFX = ENABLE_PROCEDURAL_PLACEHOLDER_SFX
 
 function SfxRouter:Play(sfxKey: string, entityId: string?, worldPosition: Vector3?): ()
-	playSfx(sfxKey, entityId, worldPosition)
+	playSfx(sfxKey, entityId, worldPosition, nil, nil)
+end
+
+function SfxRouter:ResolveCategory(sfxKey: string, eventType: string?): SfxCategory
+	return resolveCategory(sfxKey, eventType, nil)
 end
 
 function SfxRouter:Start(): ()
@@ -249,6 +587,12 @@ function SfxRouter:Stop(): ()
 		_presentationConn:Disconnect()
 		_presentationConn = nil
 	end
+	if _synthContainer ~= nil and _synthContainer.Parent ~= nil then
+		_synthContainer:Destroy()
+	end
+	_synthContainer = nil
+	_synthOutput = nil
+	_activeSynthVoices = 0
 end
 
 return SfxRouter
